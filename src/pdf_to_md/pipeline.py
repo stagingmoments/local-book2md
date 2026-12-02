@@ -145,7 +145,12 @@ class ConversionJobRunner:
             )
 
         with Image.open(raw_img_path) as im:
-            processed_halves = preprocess_page_image(im, max_side=options.max_side)
+            processed_halves = preprocess_page_image(
+                im,
+                max_side=options.max_side,
+                auto_split_spreads=options.auto_split_spreads,
+                right_to_left=options.right_to_left,
+            )
 
         if not processed_halves:
             return [PageRenderResult(pdf_page=task.page_number, book_page=None, markdown="")]
@@ -233,6 +238,7 @@ class ConversionJobRunner:
                     source_path,
                     min_digital_chars=opts.min_digital_chars,
                     page_range=opts.page_range,
+                    force_ocr=opts.force_ocr,
                 )
                 title = sanitize_stem(source_path.stem)
             else:

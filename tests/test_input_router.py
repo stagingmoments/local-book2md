@@ -147,3 +147,43 @@ def test_docx_xml_and_convert_with_parens_korean_and_generics(tmp_path: Path):
     content = md_file.read_text(encoding="utf-8")
     assert r"\<OrderLine\>" in content
     assert "./images/" in content
+
+
+def test_classify_pdf_force_ocr_watermark_and_password_error(monkeypatch, tmp_path: Path):
+    import pytest
+    from pdf_to_md.config import sanitize_stem
+    from pdf_to_md.checkpoint import compute_job_fingerprint
+
+    pdf_path = tmp_path / "mixed.pdf"
+    _write_minimal_mixed_pdf(pdf_path)
+
+    # force_ocr=True routes every page to scan
+    forced = classify_pdf_pages(pdf_path, force_ocr=True)
+    assert [t.kind for t in forced] == ["scan", "scan", "scan"]
+
+    # Watermarked scan heuristic: short text (<120 chars) + full-page image routes to scan
+    monkeypatch.setattr("pdf_to_md.input_router._has_full_page_image", lambda page: True)
+    wm_tasks = classify_pdf_pages(pdf_path, min_digital_chars=20, force_ocr=False)
+    assert [t.kind for t in wm_tasks] == ["scan", "scan", "scan"]
+
+    # Password-protected PDF raises a friendly Korean ValueError
+    def fake_pdf_doc(path_str: str):
+        raise RuntimeError("Failed to load document (error code 4: Incorrect password)")
+
+    monkeypatch.setattr("pdf_to_md.input_router.pdfium.PdfDocument", fake_pdf_doc)
+    with pytest.raises(ValueError, match="암호가 설정된 PDF"):
+        classify_pdf_pages(pdf_path)
+
+    # Long stem (>80 chars) is capped safely with a unique hash while short stems stay unchanged
+    assert sanitize_stem("짧은파일이름") == "짧은파일이름"
+    long_a = "가" * 110 + "_버전A"
+    long_b = "가" * 110 + "_버전B"
+    sa, sb = sanitize_stem(long_a), sanitize_stem(long_b)
+    assert len(sa) <= 80 and len(sb) <= 80 and sa != sb
+
+    # Checkpoint fingerprint stays identical for default options, changes when new options flip
+    fp_default = compute_job_fingerprint(pdf_path, ConversionOptions())
+    fp_no_split = compute_job_fingerprint(pdf_path, ConversionOptions(auto_split_spreads=False))
+    fp_rtl = compute_job_fingerprint(pdf_path, ConversionOptions(right_to_left=True))
+    fp_force = compute_job_fingerprint(pdf_path, ConversionOptions(force_ocr=True))
+    assert len({fp_default, fp_no_split, fp_rtl, fp_force}) == 4

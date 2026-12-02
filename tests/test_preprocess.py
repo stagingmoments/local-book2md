@@ -98,3 +98,25 @@ def test_collect_image_folder_natural_sort(tmp_path: Path):
         "page_10.png",
         "page_20.jpeg",
     ]
+
+
+def test_preprocess_landscape_no_split_and_rtl_spread_order():
+    # Landscape 16:9 slide with distinct left (red) and right (blue) marks
+    spread = Image.new("RGB", (2000, 1125), (250, 250, 250))
+    draw = ImageDraw.Draw(spread)
+    draw.rectangle([150, 200, 750, 900], fill=(200, 30, 30))
+    draw.rectangle([1250, 200, 1850, 900], fill=(30, 30, 200))
+
+    # auto_split_spreads=False keeps landscape slide intact as a single image
+    single_pages = preprocess_page_image(spread, max_side=2200, auto_split_spreads=False)
+    assert len(single_pages) == 1
+    assert single_pages[0][0] is None
+    assert single_pages[0][1].size == (2000, 1125)
+
+    # right_to_left=True returns right half (blue) first, then left half (red)
+    rtl_pages = preprocess_page_image(spread, max_side=2200, auto_split_spreads=True, right_to_left=True)
+    assert [tag for tag, _ in rtl_pages] == ["R", "L"]
+    r_px = rtl_pages[0][1].getpixel((rtl_pages[0][1].width // 2, 500))
+    l_px = rtl_pages[1][1].getpixel((rtl_pages[1][1].width // 2, 500))
+    assert r_px[2] > r_px[0]
+    assert l_px[0] > l_px[2]

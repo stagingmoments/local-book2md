@@ -47,6 +47,13 @@ def compute_job_fingerprint(
         "min_digital_chars": options.min_digital_chars,
         "min_image_px": options.min_image_px,
     }
+    # Only include new edge-case options when non-default so existing checkpoint caches stay 100% valid
+    if not options.auto_split_spreads:
+        payload["auto_split_spreads"] = False
+    if options.force_ocr:
+        payload["force_ocr"] = True
+    if options.right_to_left:
+        payload["right_to_left"] = True
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 

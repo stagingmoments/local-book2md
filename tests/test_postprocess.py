@@ -110,6 +110,29 @@ def test_blocks_renders_code_caption_as_italic_instead_of_fence(tmp_path: Path):
     assert res.markdown.count("```") == 2
 
 
+def test_blocks_and_merge_handle_nested_triple_backticks_with_4_tick_fence(tmp_path: Path):
+    src_img = tmp_path / "page.png"
+    Image.new("RGB", (800, 1000), "white").save(src_img)
+    nested_example = "마크다운 예시:\n```python\nList<String> x;\n```"
+    blocks = [{"block_label": "algorithm", "block_content": nested_example, "block_bbox": [10, 10, 400, 200]}]
+    res1 = blocks_to_page_result(blocks, pdf_page=1, source_image_path=src_img, images_dir=tmp_path / "imgs")
+    assert res1.markdown.startswith("````\n")
+    assert res1.markdown.endswith("\n````")
+    assert "List<String> x;" in res1.markdown
+
+    # Generic outside 4-tick fence is escaped, inside remains raw
+    combined_check = escape_generics_outside_code(res1.markdown + "\n\n밖의 Map<String, Integer> 타입")
+    assert "List<String> x;" in combined_check
+    assert r"Map\<String, Integer\>" in combined_check
+
+    # Cross-page code merge preserves 4-tick outer fence cleanly
+    res2 = PageRenderResult(pdf_page=2, markdown="```\nmore()\n```")
+    merged = merge_pages([res1, res2], include_page_dividers=False)
+    assert "\n\n````\n" in merged
+    assert "List<String> x;\n```\nmore()" in merged
+    assert "\n````\n\n<!-- page: 2 -->" in merged
+
+
 def test_blocks_preserves_merged_cell_html_table(tmp_path: Path):
     src_img = tmp_path / "page.png"
     Image.new("RGB", (1500, 2200), "white").save(src_img)

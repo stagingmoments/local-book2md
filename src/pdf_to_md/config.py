@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tempfile
@@ -46,10 +47,16 @@ def clamp_max_side(value: int) -> int:
     return max(MIN_MAX_SIDE, min(MAX_MAX_SIDE, int(value)))
 
 
-def sanitize_stem(name: str) -> str:
-    """Sanitize a stem for folder/file names while preserving Korean and stripping trailing dots."""
+def sanitize_stem(name: str, max_len: int = 80) -> str:
+    """Sanitize a stem for folder/file names while preserving Korean, stripping trailing dots, and capping length."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
-    return cleaned or "document"
+    if not cleaned:
+        return "document"
+    if max_len > 16 and len(cleaned) > max_len:
+        digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
+        head = cleaned[: max_len - 9].rstrip(" ._-")
+        return f"{head or 'doc'}_{digest}"
+    return cleaned
 
 
 def safe_asset_prefix(name: str) -> str:
@@ -92,6 +99,9 @@ class ConversionOptions:
     """Configuration options controlling OCR, preprocessing, and markdown output."""
 
     use_doc_unwarping: bool = False
+    auto_split_spreads: bool = True
+    force_ocr: bool = False
+    right_to_left: bool = False
     max_side: int = DEFAULT_MAX_SIDE
     min_digital_chars: int = 20
     include_page_dividers: bool = False

@@ -628,6 +628,23 @@ class MainWindow(QtWidgets.QMainWindow):
         tune_row.addStretch(1)
         opt_layout.addLayout(tune_row)
 
+        scan_opt_row = QtWidgets.QHBoxLayout()
+        self.chk_auto_split = QtWidgets.QCheckBox("양면 펼침 자동 분할 (책 스캔)")
+        self.chk_auto_split.setChecked(True)
+        self.chk_auto_split.setToolTip("16:9 가로 슬라이드(PPT)나 가로 문서는 체크를 끄면 반으로 잘리지 않습니다.")
+        self.chk_force_ocr = QtWidgets.QCheckBox("모든 페이지 강제 OCR")
+        self.chk_force_ocr.setChecked(False)
+        self.chk_force_ocr.setToolTip("워터마크 텍스트만 들어있는 스캔 PDF를 강제로 OCR 처리할 때 켜세요.")
+        self.chk_rtl = QtWidgets.QCheckBox("오른쪽→왼쪽 순서 (우철/일본서적)")
+        self.chk_rtl.setChecked(False)
+        self.chk_rtl.setToolTip("만화·고서·일본 서적처럼 오른쪽 면을 먼저 읽어야 하는 양면 스캔본에 켜세요.")
+        self.chk_auto_split.toggled.connect(self.chk_rtl.setEnabled)
+        scan_opt_row.addWidget(self.chk_auto_split)
+        scan_opt_row.addWidget(self.chk_force_ocr)
+        scan_opt_row.addWidget(self.chk_rtl)
+        scan_opt_row.addStretch(1)
+        opt_layout.addLayout(scan_opt_row)
+
         md_row = QtWidgets.QHBoxLayout()
         self.chk_frontmatter = QtWidgets.QCheckBox("상단 요약 정보(Frontmatter) 포함")
         self.chk_frontmatter.setChecked(True)
@@ -886,9 +903,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.edit_output_dir.setText(folder)
 
     def add_paths(self, paths: list[Path]) -> None:
-        empty_dirs = [Path(p) for p in paths if Path(p).exists() and Path(p).is_dir() and not collect_image_folder(Path(p))]
-        for ed in empty_dirs:
-            self.log_box.appendPlainText(f"제외됨 (이미지 파일 없음): {ed.name}")
+        for raw in paths:
+            p = Path(raw)
+            if not p.exists():
+                continue
+            if p.is_dir():
+                if not collect_image_folder(p):
+                    self.log_box.appendPlainText(f"제외됨 (이미지 파일 없음): {p.name}")
+            elif p.is_file() and p.suffix.lower() not in SUPPORTED_FILE_EXTS:
+                self.log_box.appendPlainText(
+                    f"제외됨 (지원하지 않는 형식 — .pdf, .docx, 이미지 폴더만 지원): {p.name}"
+                )
 
         accepted = filter_supported_paths(paths, existing=self._queued_paths)
         for p in accepted:
@@ -928,6 +953,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return ConversionOptions(
             use_doc_unwarping=self.chk_unwarp.isChecked(),
+            auto_split_spreads=self.chk_auto_split.isChecked(),
+            force_ocr=self.chk_force_ocr.isChecked(),
+            right_to_left=self.chk_rtl.isChecked() and self.chk_auto_split.isChecked(),
             max_side=clamp_max_side(self.slider_max_side.value()),
             include_page_dividers=self.chk_dividers.isChecked(),
             include_frontmatter=self.chk_frontmatter.isChecked(),

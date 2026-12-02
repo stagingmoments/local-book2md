@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("inputs", nargs="+", type=Path, help="Input files (.pdf, .docx) or image folders")
     parser.add_argument("--max-side", type=int, default=2200, help="Long-side resize pixels (1400-2800)")
     parser.add_argument("--unwarp", action="store_true", help="Enable UVDoc page unwarping")
+    parser.add_argument("--no-split-spreads", action="store_true", help="Disable auto half-splitting for landscape slides/tables")
+    parser.add_argument("--force-ocr", action="store_true", help="Force OCR on all PDF pages (ignores embedded watermark text)")
+    parser.add_argument("--rtl", action="store_true", help="Read split spreads right-to-left (for manga/vertical books)")
     parser.add_argument("--page-range", type=str, default=None, help="1-based page range, e.g. 1-5 or 4")
     parser.add_argument("--dividers", action="store_true", help="Insert visible --- page dividers")
     parser.add_argument("--no-frontmatter", action="store_true", help="Disable YAML frontmatter")
@@ -33,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
 
     opts = ConversionOptions(
         use_doc_unwarping=args.unwarp,
+        auto_split_spreads=not args.no_split_spreads,
+        force_ocr=args.force_ocr,
+        right_to_left=args.rtl,
         max_side=clamp_max_side(args.max_side),
         include_page_dividers=args.dividers,
         include_frontmatter=not args.no_frontmatter,

@@ -75,6 +75,9 @@ def test_main_window_defaults_presets_and_options(qapp, tmp_path: Path):
 
     assert opts.max_side == 2200
     assert opts.use_doc_unwarping is False
+    assert opts.auto_split_spreads is True
+    assert opts.force_ocr is False
+    assert opts.right_to_left is False
     assert opts.include_frontmatter is True
     assert opts.include_page_dividers is False
     assert opts.auto_shutdown_engine is True
@@ -93,6 +96,8 @@ def test_main_window_defaults_presets_and_options(qapp, tmp_path: Path):
     assert win.build_options().max_side == 2000
 
     win.chk_unwarp.setChecked(True)
+    win.chk_force_ocr.setChecked(True)
+    win.chk_rtl.setChecked(True)
     win.chk_dividers.setChecked(True)
     win.chk_test_range.setChecked(True)
     win.spin_page_start.setValue(4)
@@ -102,10 +107,26 @@ def test_main_window_defaults_presets_and_options(qapp, tmp_path: Path):
 
     opts2 = win.build_options()
     assert opts2.use_doc_unwarping is True
+    assert opts2.auto_split_spreads is True
+    assert opts2.force_ocr is True
+    assert opts2.right_to_left is True
     assert opts2.include_page_dividers is True
     assert opts2.page_range == (2, 4)
     assert opts2.output_dir_mode == "single_folder"
     assert opts2.output_dir == tmp_path / "out_all"
+
+    # Disabling auto-split disables RTL option cleanly
+    win.chk_auto_split.setChecked(False)
+    opts3 = win.build_options()
+    assert opts3.auto_split_spreads is False
+    assert opts3.right_to_left is False
+
+    # Unsupported files dropped into GUI log a clear Korean notice
+    bad_file = tmp_path / "notes.hwp"
+    bad_file.write_bytes(b"hwp")
+    win.add_paths([bad_file])
+    assert "지원하지 않는 형식" in win.log_box.toPlainText()
+    assert "notes.hwp" in win.log_box.toPlainText()
     win.close()
     win.deleteLater()
     qapp.processEvents()

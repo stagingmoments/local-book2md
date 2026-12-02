@@ -67,8 +67,9 @@ def split_spread(
     ratio_threshold: float = 1.1,
     overlap_ratio: float = 0.005,
     min_overlap_px: int = 12,
+    right_to_left: bool = False,
 ) -> list[Image.Image]:
-    """Split a landscape double-page spread into [left, right], or return [img] for single pages."""
+    """Split a landscape double-page spread into [left, right] (or [right, left] if RTL), or [img] for single pages."""
     if not is_double_spread(img, ratio_threshold=ratio_threshold):
         return [img]
 
@@ -77,7 +78,7 @@ def split_spread(
     overlap = max(min_overlap_px, int(w * overlap_ratio))
     left = img.crop((0, 0, min(w, gx + overlap), h))
     right = img.crop((max(0, gx - overlap), 0, w, h))
-    return [left, right]
+    return [right, left] if right_to_left else [left, right]
 
 
 def resize_long_side(img: Image.Image, max_side: int = 2200) -> Image.Image:
@@ -110,15 +111,25 @@ def preprocess_page_image(
     img: Image.Image,
     max_side: int = 2200,
     ratio_threshold: float = 1.1,
+    auto_split_spreads: bool = True,
+    right_to_left: bool = False,
 ) -> list[tuple[str | None, Image.Image]]:
-    """Normalize EXIF, split spreads, drop blank halves, and downscale; returns [(side_tag, img)]."""
+    """Normalize EXIF, optionally split spreads (LTR/RTL), drop blank halves, and downscale."""
     normalized = normalize_exif(img)
-    halves = split_spread(normalized, ratio_threshold=ratio_threshold)
+    if auto_split_spreads:
+        halves = split_spread(
+            normalized,
+            ratio_threshold=ratio_threshold,
+            right_to_left=right_to_left,
+        )
+    else:
+        halves = [normalized]
     is_spread = len(halves) == 2
+    side_labels = ("R", "L") if right_to_left else ("L", "R")
     output: list[tuple[str | None, Image.Image]] = []
     for idx, half in enumerate(halves):
         if is_blank_page(half):
             continue
-        side_tag = ("L" if idx == 0 else "R") if is_spread else None
+        side_tag = side_labels[idx] if is_spread else None
         output.append((side_tag, resize_long_side(half, max_side=max_side)))
     return output

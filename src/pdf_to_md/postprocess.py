@@ -187,15 +187,32 @@ def _escape_generics_in_prose(segment: str) -> str:
     return work
 
 
+_CODE_SPAN_RE = re.compile(
+    r"(?P<fence>`{3,})[^\n]*\n[\s\S]*?\n(?P=fence)(?=\s*(?:\n|$))"
+    r"|``(?:(?!``)[^\n])+``"
+    r"|`[^`\n]+`"
+)
+
+
+def wrap_fenced_code(code: str, info: str = "") -> str:
+    """Wrap code in a backtick fence strictly longer than any backtick run inside code."""
+    runs = re.findall(r"`{3,}", code)
+    fence_len = max(3, max((len(r) for r in runs), default=2) + 1)
+    fence = "`" * fence_len
+    return f"{fence}{info}\n{code}\n{fence}"
+
+
 def escape_generics_outside_code(text: str) -> str:
-    """Escape generic angle-bracket types outside fenced code blocks and single/double inline code spans."""
-    parts = re.split(r"(```[\s\S]*?```|``(?:(?!``)[^\n])+``|`[^`\n]+`)", text)
+    """Escape generic angle-bracket types outside fenced code blocks (3+ backticks) and inline code spans."""
     out: list[str] = []
-    for idx, part in enumerate(parts):
-        if idx % 2 == 1:
-            out.append(part)
-        else:
-            out.append(_escape_generics_in_prose(part))
+    pos = 0
+    for m in _CODE_SPAN_RE.finditer(text):
+        if m.start() > pos:
+            out.append(_escape_generics_in_prose(text[pos : m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        out.append(_escape_generics_in_prose(text[pos:]))
     return "".join(out)
 
 
@@ -295,7 +312,7 @@ def blocks_to_page_result(
                         rendered_chunks.append(f"*{raw_code.strip()}*")
                     else:
                         cleaned_code = collapse_vlm_repetition(raw_code)
-                        rendered_chunks.append(f"```\n{cleaned_code}\n```")
+                        rendered_chunks.append(wrap_fenced_code(cleaned_code))
             elif label == "table":
                 if content:
                     rendered_chunks.append(html_table_to_markdown(content))
@@ -446,32 +463,39 @@ def _is_continuation_prose(block: str) -> bool:
 
 
 def _split_blocks(md: str) -> list[str]:
-    """Split markdown into top-level blocks without splitting inside fenced code or HTML tables."""
+    """Split markdown into top-level blocks without splitting inside dynamic-length fenced code or HTML tables."""
     lines = md.splitlines()
     blocks: list[str] = []
     cur: list[str] = []
-    in_fence = False
+    fence_len = 0
     in_html_table = False
 
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        if fence_len == 0:
+            m_open = re.match(r"^(`{3,})", stripped)
+            if m_open:
+                fence_len = len(m_open.group(1))
+                cur.append(line)
+                continue
+        else:
+            if re.fullmatch(r"`{" + str(fence_len) + r",}", stripped):
+                fence_len = 0
             cur.append(line)
             continue
-        if not in_fence:
-            if "<table" in stripped.lower():
-                in_html_table = True
-            if in_html_table:
-                cur.append(line)
-                if "</table>" in stripped.lower():
-                    in_html_table = False
-                continue
-            if stripped == "":
-                if cur:
-                    blocks.append("\n".join(cur).strip())
-                    cur = []
-                continue
+
+        if "<table" in stripped.lower():
+            in_html_table = True
+        if in_html_table:
+            cur.append(line)
+            if "</table>" in stripped.lower():
+                in_html_table = False
+            continue
+        if stripped == "":
+            if cur:
+                blocks.append("\n".join(cur).strip())
+                cur = []
+            continue
         cur.append(line)
     if cur:
         blocks.append("\n".join(cur).strip())
@@ -480,7 +504,12 @@ def _split_blocks(md: str) -> list[str]:
 
 def _is_fenced_code_block(block: str) -> bool:
     lines = block.strip().splitlines()
-    return len(lines) >= 2 and lines[0].strip().startswith("```") and lines[-1].strip() == "```"
+    if len(lines) < 2:
+        return False
+    m_open = re.match(r"^(`{3,})", lines[0].strip())
+    if not m_open:
+        return False
+    return re.fullmatch(r"`{" + str(len(m_open.group(1))) + r",}", lines[-1].strip()) is not None
 
 
 def _is_pipe_table_block(block: str) -> bool:
@@ -546,11 +575,13 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
         prev_block = out_blocks[-1] if out_blocks else ""
         first_block = page_blocks[0]
 
-        # 1. Cross-page fenced code block merge
+        # 1. Cross-page fenced code block merge (preserving longest inner fence)
         if _is_fenced_code_block(prev_block) and _is_fenced_code_block(first_block):
             prev_lines = prev_block.splitlines()
             next_lines = first_block.splitlines()
-            out_blocks[-1] = "\n".join(prev_lines[:-1] + next_lines[1:])
+            open_info = re.sub(r"^`{3,}", "", prev_lines[0].strip())
+            merged_inner = "\n".join(prev_lines[1:-1] + next_lines[1:-1])
+            out_blocks[-1] = wrap_fenced_code(merged_inner, info=open_info)
             if include_page_dividers:
                 out_blocks.append("---")
             out_blocks.append(marker)

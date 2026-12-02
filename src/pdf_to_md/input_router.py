@@ -48,27 +48,64 @@ def slice_page_range(total_pages: int, page_range: tuple[int, int] | None) -> li
     return list(range(start_clamped, end_clamped + 1))
 
 
+def _open_pdf_document(pdf_path: Path) -> pdfium.PdfDocument:
+    """Open a PDF via pypdfium2 and translate password-protected PDF errors into clear Korean."""
+    try:
+        return pdfium.PdfDocument(str(pdf_path))
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "password" in msg:
+            raise ValueError(
+                f"암호가 설정된 PDF 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요: {pdf_path.name}"
+            ) from exc
+        raise
+
+
+def _has_full_page_image(page: pdfium.PdfPage, min_area_ratio: float = 0.60) -> bool:
+    """Return True if the page contains an embedded bitmap image covering most of the page area."""
+    try:
+        pw, ph = page.get_size()
+        page_area = float(pw) * float(ph)
+        if page_area <= 0:
+            return False
+        for obj in page.get_objects(filter=(pdfium.raw.FPDF_PAGEOBJ_IMAGE,)):
+            left, bottom, right, top = obj.get_bounds()
+            obj_area = max(0.0, float(right) - float(left)) * max(0.0, float(top) - float(bottom))
+            if (obj_area / page_area) >= min_area_ratio:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def classify_pdf_pages(
     pdf_path: Path,
     min_digital_chars: int = 20,
     page_range: tuple[int, int] | None = None,
+    force_ocr: bool = False,
 ) -> list[PageTask]:
     """Inspect each PDF page via pypdfium2 and route digital text vs scanned image pages."""
-    doc = pdfium.PdfDocument(str(pdf_path))
+    doc = _open_pdf_document(pdf_path)
     try:
         total = len(doc)
         selected = slice_page_range(total, page_range)
         tasks: list[PageTask] = []
         for pno in selected:
+            if force_ocr:
+                tasks.append(PageTask(page_number=pno, kind="scan", source_name=pdf_path.name))
+                continue
             page = doc[pno - 1]
             textpage = page.get_textpage()
             try:
                 raw_text = textpage.get_text_range() or ""
+                cleaned = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                is_watermarked_scan = (
+                    min_digital_chars <= len(cleaned) < 120 and _has_full_page_image(page)
+                )
             finally:
                 textpage.close()
                 page.close()
-            cleaned = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
-            if len(cleaned) >= min_digital_chars:
+            if len(cleaned) >= min_digital_chars and not is_watermarked_scan:
                 tasks.append(PageTask(page_number=pno, kind="digital", text=cleaned, source_name=pdf_path.name))
             else:
                 tasks.append(PageTask(page_number=pno, kind="scan", source_name=pdf_path.name))
