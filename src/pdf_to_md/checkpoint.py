@@ -239,3 +239,49 @@ def clear_jobs_cache(cache_root: Path, older_than_days: int | None = None) -> tu
         except OSError:
             pass
     return removed, freed
+
+
+def cleanup_stale_temp_artifacts(
+    temp_root: Path,
+    max_log_bytes: int = 5 * 1024 * 1024,
+    min_age_seconds: float = 0.0,
+) -> tuple[int, int]:
+    """Clean orphaned temp/job_* & docx_media_* folders and trim oversized vllm_daemon.log without touching cache/jobs."""
+    root = Path(temp_root)
+    if not root.exists():
+        return 0, 0
+
+    now = time.time()
+    removed_dirs = 0
+    freed_bytes = 0
+
+    for entry in list(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        if not (entry.name.startswith("job_") or entry.name.startswith("docx_media_")):
+            continue
+        try:
+            if min_age_seconds > 0 and (now - entry.stat().st_mtime) < min_age_seconds:
+                continue
+            sz = _dir_size_bytes(entry)
+            shutil.rmtree(entry)
+            removed_dirs += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+
+    daemon_log = root / "vllm_daemon.log"
+    if daemon_log.is_file():
+        try:
+            sz = daemon_log.stat().st_size
+            if sz > max_log_bytes and (min_age_seconds <= 0 or (now - daemon_log.stat().st_mtime) >= min_age_seconds):
+                tail_bytes = b""
+                with daemon_log.open("rb") as fh:
+                    fh.seek(max(0, sz - 65536))
+                    tail_bytes = fh.read()
+                daemon_log.write_bytes(tail_bytes)
+                freed_bytes += max(0, sz - len(tail_bytes))
+        except OSError:
+            pass
+
+    return removed_dirs, freed_bytes

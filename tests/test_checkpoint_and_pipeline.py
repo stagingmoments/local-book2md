@@ -319,3 +319,36 @@ def test_jobs_cache_stats_and_selective_cleanup(tmp_path: Path):
     assert removed2 == 1 and freed2 == 4096
     assert get_jobs_cache_stats(cache_root) == (0, 0)
 
+
+def test_cleanup_stale_temp_artifacts_preserves_checkpoint_cache(tmp_path: Path):
+    from pdf_to_md.checkpoint import cleanup_stale_temp_artifacts
+
+    cache_root = tmp_path / "cache"
+    saved_page = cache_root / "jobs" / "book_600" / "page_0600.json"
+    saved_page.parent.mkdir(parents=True)
+    saved_page.write_text('{"pdf_page": 600}', encoding="utf-8")
+
+    temp_root = tmp_path / "temp"
+    stale_job = temp_root / "job_crashed_123"
+    stale_docx = temp_root / "docx_media_999"
+    keep_dir = temp_root / "other_user_folder"
+    stale_job.mkdir(parents=True)
+    stale_docx.mkdir(parents=True)
+    keep_dir.mkdir(parents=True)
+    (stale_job / "raw_p0601.png").write_bytes(b"png" * 1000)
+    (stale_docx / "img1.png").write_bytes(b"img" * 500)
+    (keep_dir / "note.txt").write_text("keep", encoding="utf-8")
+
+    daemon_log = temp_root / "vllm_daemon.log"
+    daemon_log.write_bytes(b"L" * (6 * 1024 * 1024))
+
+    removed, freed = cleanup_stale_temp_artifacts(temp_root)
+    assert removed == 2
+    assert freed > 5 * 1024 * 1024
+    assert not stale_job.exists()
+    assert not stale_docx.exists()
+    assert keep_dir.exists()
+    assert daemon_log.stat().st_size <= 65536
+    # Crucial: 600-page checkpoint cache MUST remain completely untouched!
+    assert saved_page.exists()
+

@@ -10,12 +10,18 @@ from typing import Callable
 from PIL import Image, ImageDraw, ImageFont
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
-from pdf_to_md.checkpoint import clear_jobs_cache, format_bytes_human, get_jobs_cache_stats
+from pdf_to_md.checkpoint import (
+    cleanup_stale_temp_artifacts,
+    clear_jobs_cache,
+    format_bytes_human,
+    get_jobs_cache_stats,
+)
 from pdf_to_md.config import (
     APP_ROOT,
     DEFAULT_CACHE_DIR,
     DEFAULT_MAX_SIDE,
     DEFAULT_SAFE_OUTPUT_ROOT,
+    DEFAULT_TEMP_DIR,
     MAX_MAX_SIDE,
     MIN_MAX_SIDE,
     ConversionOptions,
@@ -1283,6 +1289,9 @@ def main() -> int:
     cli_paths = [a for a in sys.argv[1:] if a and not a.startswith("-")]
     if notify_existing_instance(paths=cli_paths):
         return 0
+
+    # Safe to clean orphaned temp/job_* after confirming no existing GUI instance is running
+    cleanup_stale_temp_artifacts(DEFAULT_TEMP_DIR)
 
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(QtGui.QIcon(str(DEFAULT_ICON_PATH)))
