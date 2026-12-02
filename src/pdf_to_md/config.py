@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -121,10 +122,40 @@ class ConversionOptions:
     auto_shutdown_engine: bool = True
 
 
-def resolve_output_paths(source_path: Path, options: ConversionOptions) -> tuple[Path, Path, Path, str]:
-    """Return (out_dir, md_path, images_dir, image_prefix) for a source file or image folder."""
+_SOURCES_INDEX_NAME = ".sources.json"
+
+
+def _load_sources_index(out_dir: Path) -> dict[str, str]:
+    idx_path = out_dir / _SOURCES_INDEX_NAME
+    if not idx_path.exists():
+        return {}
+    try:
+        data = json.loads(idx_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def record_single_folder_source(out_dir: Path, md_filename: str, source_path: Path) -> None:
+    """Remember which source_path owns md_filename in single_folder mode so re-runs overwrite safely."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = out_dir / _SOURCES_INDEX_NAME
+    mapping = _load_sources_index(out_dir)
+    mapping[md_filename] = str(source_path.resolve())
+    tmp = idx_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(idx_path)
+
+
+def resolve_output_paths(
+    source_path: Path,
+    options: ConversionOptions,
+    reserved_names: set[str] | None = None,
+) -> tuple[Path, Path, Path, str]:
+    """Return (out_dir, md_path, images_dir, image_prefix), avoiding collisions in single_folder mode."""
     stem = sanitize_stem(source_path.name if source_path.is_dir() else source_path.stem)
-    asset_stem = safe_asset_prefix(stem)
 
     if options.output_dir_mode == "single_folder":
         if options.output_dir is None:
@@ -132,9 +163,27 @@ def resolve_output_paths(source_path: Path, options: ConversionOptions) -> tuple
         out_dir = Path(options.output_dir)
         if options.redirect_c_drive_output and is_c_drive_path(out_dir):
             out_dir = DEFAULT_SAFE_OUTPUT_ROOT
-        md_path = out_dir / f"{stem}.md"
+
+        src_resolved = str(source_path.resolve())
+        sources_map = _load_sources_index(out_dir)
+        chosen_stem = stem
+        suffix_num = 1
+        while True:
+            candidate_name = f"{chosen_stem}.md"
+            candidate_path = out_dir / candidate_name
+            in_batch_conflict = reserved_names is not None and candidate_name in reserved_names
+            owner = sources_map.get(candidate_name)
+            disk_conflict = candidate_path.exists() and (owner != src_resolved)
+            if not in_batch_conflict and not disk_conflict:
+                break
+            suffix_num += 1
+            chosen_stem = f"{stem} ({suffix_num})"
+
+        if reserved_names is not None:
+            reserved_names.add(f"{chosen_stem}.md")
+        md_path = out_dir / f"{chosen_stem}.md"
         images_dir = out_dir / "images"
-        image_prefix = f"{asset_stem}_"
+        image_prefix = f"{safe_asset_prefix(chosen_stem)}_"
     else:
         out_dir = source_path.parent / f"{stem}_md"
         if options.redirect_c_drive_output and is_c_drive_path(out_dir):

@@ -10,8 +10,10 @@ from typing import Callable
 from PIL import Image, ImageDraw, ImageFont
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
+from pdf_to_md.checkpoint import clear_jobs_cache, format_bytes_human, get_jobs_cache_stats
 from pdf_to_md.config import (
     APP_ROOT,
+    DEFAULT_CACHE_DIR,
     DEFAULT_MAX_SIDE,
     DEFAULT_SAFE_OUTPUT_ROOT,
     MAX_MAX_SIDE,
@@ -360,6 +362,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._worker: ConversionWorker | None = None
         self._cancel_event = threading.Event()
         self._last_output_dir: Path | None = None
+        self._last_cache_bytes = 0
         self._gpu_poll_stop: threading.Event | None = None
         self._active_phase = ""
         self._phase_label = ""
@@ -390,6 +393,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_ui()
         self._apply_styles()
+        self._refresh_cache_button(running=False)
         self._sync_action_buttons()
         self._connect_screen_watchers()
         if enable_tray and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
@@ -718,6 +722,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_open_result.setEnabled(False)
         self.btn_open_result.clicked.connect(self._on_open_result)
 
+        self.btn_clear_cache = QtWidgets.QPushButton("캐시 비우기 (0 MB)")
+        self.btn_clear_cache.clicked.connect(self._on_clear_cache)
+
         self.btn_cancel = QtWidgets.QPushButton("변환 중단")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._on_cancel)
@@ -729,6 +736,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_start.clicked.connect(self.start_conversion)
 
         action_row.addWidget(self.btn_open_result)
+        action_row.addWidget(self.btn_clear_cache)
         action_row.addStretch(1)
         action_row.addWidget(self.btn_cancel)
         action_row.addWidget(self.btn_start)
@@ -975,6 +983,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_remove.setEnabled(not running and has_items)
         self.btn_clear.setEnabled(not running and has_items)
         self.btn_open_result.setEnabled(self._last_output_dir is not None and self._last_output_dir.exists())
+        self.btn_clear_cache.setEnabled((not running) and self._last_cache_bytes > 0)
+
+    def _refresh_cache_button(self, running: bool | None = None) -> None:
+        if running is None:
+            running = self._worker is not None and self._worker.isRunning()
+        job_cnt, total_bytes = get_jobs_cache_stats(DEFAULT_CACHE_DIR)
+        self._last_cache_bytes = total_bytes
+        size_txt = format_bytes_human(total_bytes)
+        self.btn_clear_cache.setText(f"캐시 비우기 ({size_txt})")
+        self.btn_clear_cache.setToolTip(
+            f"이어하기 임시 캐시: {job_cnt}권 분량 ({size_txt}) — 완성된 Markdown 결과 파일에는 영향이 없습니다."
+        )
+        self.btn_clear_cache.setEnabled((not running) and total_bytes > 0)
+
+    def _on_clear_cache(self) -> None:
+        job_cnt, total_bytes = get_jobs_cache_stats(DEFAULT_CACHE_DIR)
+        if total_bytes <= 0:
+            self._refresh_cache_button()
+            return
+        size_txt = format_bytes_human(total_bytes)
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            "이어하기 캐시 정리",
+            f"현재 저장된 이어하기 캐시 {job_cnt}권 분량({size_txt})을 비울까요?\n\n"
+            "(이미 완성된 Markdown 및 이미지 파일은 지워지지 않습니다.)",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if ans == QtWidgets.QMessageBox.StandardButton.Yes:
+            removed, freed = clear_jobs_cache(DEFAULT_CACHE_DIR)
+            self.log_box.appendPlainText(
+                f"[캐시] 이어하기 캐시 {removed}건({format_bytes_human(freed)}) 정리 완료"
+            )
+            self._refresh_cache_button()
 
     def start_conversion(self) -> None:
         if not self._queued_paths or (self._worker is not None and self._worker.isRunning()):
@@ -1160,6 +1202,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_tray_tooltip("변환 완료 (대기 중)")
         if self._explicitly_hidden_to_tray:
             self.restore_and_raise()
+        self._refresh_cache_button(running=False)
         self._sync_action_buttons()
 
     def _on_failed_batch(self, error_msg: str) -> None:
@@ -1172,6 +1215,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_tray_tooltip("오류 발생")
         if self._explicitly_hidden_to_tray:
             self.restore_and_raise()
+        self._refresh_cache_button(running=False)
         self._sync_action_buttons()
         QtWidgets.QMessageBox.critical(self, "변환 오류", error_msg)
 
@@ -1234,6 +1278,7 @@ class MainWindow(QtWidgets.QMainWindow):
 def main() -> int:
     enforce_non_c_env()
     create_app_icon(DEFAULT_ICON_PATH)
+    clear_jobs_cache(DEFAULT_CACHE_DIR, older_than_days=30)
     app = QtWidgets.QApplication(sys.argv)
     cli_paths = [a for a in sys.argv[1:] if a and not a.startswith("-")]
     if notify_existing_instance(paths=cli_paths):

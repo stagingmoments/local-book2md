@@ -204,7 +204,7 @@ def test_gui_displays_live_gpu_badge_boot_status_and_page_preview(qapp, tmp_path
                     "status_update",
                     {"phase": "engine_boot", "message": "글자 인식 AI 모델(1.8GB) 그래픽카드에 불러오는 중...", "elapsed_s": 5.0},
                 )
-                time.sleep(0.15)
+                time.sleep(0.25)
                 progress_cb("page_done", {"page": 1, "total_pages": 2, "cached": False, "duration_s": 1.8, "preview": "1.1 도메인 모델의 이해"})
                 progress_cb("page_done", {"page": 2, "total_pages": 2, "cached": True, "preview": "1.2 엔티티와 밸류"})
                 progress_cb("status_update", {"phase": "engine_shutdown", "message": "GPU / WSL 엔진 자동 종료 및 메모리 회수 중..."})
@@ -237,6 +237,33 @@ def test_gui_displays_live_gpu_badge_boot_status_and_page_preview(qapp, tmp_path
     assert '[1/2] 완료 (1.8초) | "1.1 도메인 모델의 이해"' in log_text
     assert '[2/2] 캐시에서 불러옴 | "1.2 엔티티와 밸류"' in log_text
     assert "VRAM 점유 0%" in win.lbl_engine_badge.text()
+
+    win.close()
+    win.deleteLater()
+    qapp.processEvents()
+
+
+def test_gui_cache_button_displays_size_and_clears_safely(qapp, monkeypatch, tmp_path: Path):
+    fake_cache = tmp_path / "isolated_cache"
+    job_dir = fake_cache / "jobs" / "abc123"
+    job_dir.mkdir(parents=True)
+    (job_dir / "page_0001.json").write_bytes(b"z" * (1024 * 1024 + 200000))
+
+    monkeypatch.setattr("pdf_to_md.gui.DEFAULT_CACHE_DIR", fake_cache)
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.Yes,
+    )
+
+    win = MainWindow(engine_shutdown_fn=lambda: None)
+    assert "MB" in win.btn_clear_cache.text()
+    assert win.btn_clear_cache.isEnabled() is True
+
+    win.btn_clear_cache.click()
+    assert "0 MB" in win.btn_clear_cache.text()
+    assert win.btn_clear_cache.isEnabled() is False
+    assert not job_dir.exists()
 
     win.close()
     win.deleteLater()

@@ -20,6 +20,7 @@ from pdf_to_md.checkpoint import (
 from pdf_to_md.config import (
     ConversionOptions,
     is_c_drive_path,
+    record_single_folder_source,
     resolve_output_paths,
     safe_asset_prefix,
     sanitize_stem,
@@ -189,6 +190,7 @@ class ConversionJobRunner:
         ensure_gpu_backend: Callable[[], OcrBackend],
         cancel_event: threading.Event | None = None,
         recover_gpu_backend: Callable[[], OcrBackend | None] | None = None,
+        reserved_names: set[str] | None = None,
     ) -> JobSummary:
         t0 = time.perf_counter()
         would_be_c = (
@@ -197,7 +199,9 @@ class ConversionJobRunner:
             else is_c_drive_path(source_path)
         )
         redirected = bool(opts.redirect_c_drive_output and would_be_c)
-        out_dir, md_path, images_dir, image_prefix = resolve_output_paths(source_path, opts)
+        out_dir, md_path, images_dir, image_prefix = resolve_output_paths(
+            source_path, opts, reserved_names=reserved_names
+        )
         failed_log = out_dir / "failed_pages.jsonl"
         clear_failed_records_for_source(failed_log, str(source_path))
 
@@ -217,6 +221,8 @@ class ConversionJobRunner:
                     md_filename=md_path.name,
                     image_prefix=image_prefix,
                 )
+                if opts.output_dir_mode == "single_folder":
+                    record_single_folder_source(out_dir, written.name, source_path)
                 self._emit(progress_cb, "page_done", page=1, total_pages=1)
                 return JobSummary(
                     source_path=source_path,
@@ -396,6 +402,8 @@ class ConversionJobRunner:
                 options=opts,
             )
             md_path.write_text(final_md, encoding="utf-8")
+            if opts.output_dir_mode == "single_folder":
+                record_single_folder_source(out_dir, md_path.name, source_path)
 
             return JobSummary(
                 source_path=source_path,
@@ -512,6 +520,7 @@ class ConversionJobRunner:
 
         summaries: list[JobSummary] = []
         total_files = len(inputs)
+        reserved_single_names: set[str] = set()
 
         with SystemSleepGuard(enabled=True):
             try:
@@ -528,6 +537,7 @@ class ConversionJobRunner:
                             ensure_gpu_backend,
                             cancel_event=cancel_event,
                             recover_gpu_backend=recover_gpu_backend,
+                            reserved_names=reserved_single_names if opts.output_dir_mode == "single_folder" else None,
                         )
                     )
             finally:

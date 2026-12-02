@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -165,3 +168,74 @@ def append_failed_page(jsonl_path: Path, record: dict[str, Any]) -> None:
     }
     with jsonl_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                    elif entry.is_dir(follow_symlinks=False):
+                        total += _dir_size_bytes(Path(entry.path))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    """Format byte count into a short Korean-friendly size string (0 MB / KB / MB / GB)."""
+    if num_bytes <= 0:
+        return "0 MB"
+    if num_bytes < 1024 * 1024:
+        return f"{max(1, round(num_bytes / 1024))} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 ** 2):.1f} MB"
+    return f"{num_bytes / (1024 ** 3):.2f} GB"
+
+
+def get_jobs_cache_stats(cache_root: Path) -> tuple[int, int]:
+    """Return (job_folder_count, total_bytes) under cache_root/jobs."""
+    jobs_root = Path(cache_root) / "jobs"
+    if not jobs_root.exists():
+        return 0, 0
+    job_dirs = [d for d in jobs_root.iterdir() if d.is_dir()]
+    total_bytes = sum(_dir_size_bytes(d) for d in job_dirs)
+    return len(job_dirs), total_bytes
+
+
+def clear_jobs_cache(cache_root: Path, older_than_days: int | None = None) -> tuple[int, int]:
+    """Delete all or expired job cache folders and return (removed_jobs, freed_bytes)."""
+    jobs_root = Path(cache_root) / "jobs"
+    if not jobs_root.exists():
+        return 0, 0
+    cutoff_ts: float | None = None
+    if older_than_days is not None:
+        cutoff_ts = time.time() - (max(0, older_than_days) * 86400)
+
+    removed = 0
+    freed = 0
+    for d in list(jobs_root.iterdir()):
+        if not d.is_dir():
+            continue
+        try:
+            if cutoff_ts is not None:
+                latest_mtime = d.stat().st_mtime
+                for f in d.iterdir():
+                    try:
+                        latest_mtime = max(latest_mtime, f.stat().st_mtime)
+                    except OSError:
+                        pass
+                if latest_mtime > cutoff_ts:
+                    continue
+            sz = _dir_size_bytes(d)
+            shutil.rmtree(d)
+            removed += 1
+            freed += sz
+        except OSError:
+            pass
+    return removed, freed

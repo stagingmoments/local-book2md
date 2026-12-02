@@ -253,3 +253,69 @@ def test_pipeline_self_heals_when_vllm_disconnects_mid_batch(tmp_path: Path):
     assert state["restarts"] == 1
     assert state["p2_attempts"] == 2
 
+
+def test_single_folder_avoids_overwriting_same_named_sources_and_allows_rerun(tmp_path: Path):
+    dir_a = tmp_path / "ch1"
+    dir_b = tmp_path / "ch2"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    docx_a = dir_a / "요약.docx"
+    docx_b = dir_b / "요약.docx"
+    _make_sample_docx(docx_a)
+    _make_sample_docx(docx_b)
+
+    single_out = tmp_path / "collected"
+    opts = ConversionOptions(
+        output_dir_mode="single_folder",
+        output_dir=single_out,
+        cache_dir=tmp_path / "cache",
+        temp_dir=tmp_path / "temp",
+    )
+    runner = ConversionJobRunner(ocr_backend=FakeOcrBackend())
+    res = runner.convert_batch([docx_a, docx_b], opts)
+
+    assert res[0].output_md == single_out / "요약.md"
+    assert res[1].output_md == single_out / "요약 (2).md"
+    assert (single_out / "요약.md").exists()
+    assert (single_out / "요약 (2).md").exists()
+
+    # Re-running the same source file updates its own file instead of creating (3)
+    res_again = runner.convert_file(docx_a, opts)
+    assert res_again.output_md == single_out / "요약.md"
+    assert not (single_out / "요약 (3).md").exists()
+
+
+def test_jobs_cache_stats_and_selective_cleanup(tmp_path: Path):
+    import os
+    import time
+    from pdf_to_md.checkpoint import clear_jobs_cache, format_bytes_human, get_jobs_cache_stats
+
+    cache_root = tmp_path / "cache"
+    old_job = cache_root / "jobs" / "old_job_111"
+    new_job = cache_root / "jobs" / "new_job_222"
+    old_job.mkdir(parents=True)
+    new_job.mkdir(parents=True)
+    f_old = old_job / "page_0001.json"
+    f_new = new_job / "page_0001.json"
+    f_old.write_bytes(b"x" * 2048)
+    f_new.write_bytes(b"y" * 4096)
+
+    old_ts = time.time() - (45 * 86400)
+    os.utime(f_old, (old_ts, old_ts))
+    os.utime(old_job, (old_ts, old_ts))
+
+    cnt, total = get_jobs_cache_stats(cache_root)
+    assert cnt == 2 and total == 6144
+    assert format_bytes_human(0) == "0 MB"
+    assert format_bytes_human(total) == "6 KB"
+
+    # Prune >30 days keeps new_job intact
+    removed, freed = clear_jobs_cache(cache_root, older_than_days=30)
+    assert removed == 1 and freed == 2048
+    assert not old_job.exists() and new_job.exists()
+
+    # Full clear removes remaining
+    removed2, freed2 = clear_jobs_cache(cache_root)
+    assert removed2 == 1 and freed2 == 4096
+    assert get_jobs_cache_stats(cache_root) == (0, 0)
+
