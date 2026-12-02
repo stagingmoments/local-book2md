@@ -38,6 +38,7 @@ from pdf_to_md.postprocess import (
     blocks_to_page_result,
     clean_digital_pages,
 )
+from pdf_to_md.power_guard import SystemSleepGuard
 from pdf_to_md.preprocess import preprocess_page_image
 from pdf_to_md.wsl_engine import WslEngineManager
 
@@ -506,33 +507,34 @@ class ConversionJobRunner:
         summaries: list[JobSummary] = []
         total_files = len(inputs)
 
-        try:
-            for file_idx, item in enumerate(inputs, start=1):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                src = Path(item)
-                self._emit(progress_cb, "batch_item", index=file_idx, total=total_files, source=str(src))
-                summaries.append(
-                    self._convert_single(
-                        src,
-                        opts,
-                        progress_cb,
-                        ensure_gpu_backend,
-                        cancel_event=cancel_event,
-                        recover_gpu_backend=recover_gpu_backend,
+        with SystemSleepGuard(enabled=True):
+            try:
+                for file_idx, item in enumerate(inputs, start=1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    src = Path(item)
+                    self._emit(progress_cb, "batch_item", index=file_idx, total=total_files, source=str(src))
+                    summaries.append(
+                        self._convert_single(
+                            src,
+                            opts,
+                            progress_cb,
+                            ensure_gpu_backend,
+                            cancel_event=cancel_event,
+                            recover_gpu_backend=recover_gpu_backend,
+                        )
                     )
-                )
-        finally:
-            if owns_backend and isinstance(shared_backend, WslPaddleOcrClient):
-                shared_backend.close()
-            if opts.auto_shutdown_engine and self._injected_backend is None:
-                if used_real_engine and engine_mgr is not None:
-                    self._emit(
-                        progress_cb,
-                        "status_update",
-                        phase="engine_shutdown",
-                        message="GPU / WSL 엔진 자동 종료 및 메모리 회수 중...",
-                    )
-                    engine_mgr.shutdown(terminate_wsl=True)
+            finally:
+                if owns_backend and isinstance(shared_backend, WslPaddleOcrClient):
+                    shared_backend.close()
+                if opts.auto_shutdown_engine and self._injected_backend is None:
+                    if used_real_engine and engine_mgr is not None:
+                        self._emit(
+                            progress_cb,
+                            "status_update",
+                            phase="engine_shutdown",
+                            message="GPU / WSL 엔진 자동 종료 및 메모리 회수 중...",
+                        )
+                        engine_mgr.shutdown(terminate_wsl=True)
 
         return summaries

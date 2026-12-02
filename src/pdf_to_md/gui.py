@@ -972,6 +972,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_page_progress.setText("페이지 진행: 작업 시작 중... (경과 0초)")
         self.lbl_eta.setText("예상 남은 시간: 계산 중... · 경과 0초")
         self.log_box.clear()
+        self.log_box.appendPlainText("[안내] 변환 중 PC 본체 절전(수면) 모드를 자동 방지합니다. (모니터는 꺼두셔도 됩니다)")
 
         self.lbl_engine_badge.setText("변환 실행 중 (필요 시 GPU 엔진 자동 기동)")
         self.lbl_engine_badge.setObjectName("BadgeActive")
