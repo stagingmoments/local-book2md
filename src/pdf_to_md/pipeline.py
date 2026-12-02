@@ -182,6 +182,7 @@ class ConversionJobRunner:
         progress_cb: ProgressCallback | None,
         ensure_gpu_backend: Callable[[], OcrBackend],
         cancel_event: threading.Event | None = None,
+        recover_gpu_backend: Callable[[], OcrBackend | None] | None = None,
     ) -> JobSummary:
         t0 = time.perf_counter()
         would_be_c = (
@@ -293,17 +294,39 @@ class ConversionJobRunner:
                                 total_pages=total_pages,
                                 message=f"{idx} / {total_pages}쪽 읽는 중...",
                             )
-                            sub_results = self._process_scan_task(
-                                task=task,
-                                pdf_doc=pdf_doc,
-                                source_path=source_path,
-                                options=opts,
-                                backend=backend,
-                                images_dir=images_dir,
-                                image_prefix=image_prefix,
-                                job_temp_dir=job_temp_dir,
-                                cancel_event=cancel_event,
-                            )
+                            try:
+                                sub_results = self._process_scan_task(
+                                    task=task,
+                                    pdf_doc=pdf_doc,
+                                    source_path=source_path,
+                                    options=opts,
+                                    backend=backend,
+                                    images_dir=images_dir,
+                                    image_prefix=image_prefix,
+                                    job_temp_dir=job_temp_dir,
+                                    cancel_event=cancel_event,
+                                )
+                            except InterruptedError:
+                                raise
+                            except Exception:
+                                if recover_gpu_backend is None or (
+                                    cancel_event is not None and cancel_event.is_set()
+                                ):
+                                    raise
+                                recovered = recover_gpu_backend()
+                                if recovered is None:
+                                    raise
+                                sub_results = self._process_scan_task(
+                                    task=task,
+                                    pdf_doc=pdf_doc,
+                                    source_path=source_path,
+                                    options=opts,
+                                    backend=recovered,
+                                    images_dir=images_dir,
+                                    image_prefix=image_prefix,
+                                    job_temp_dir=job_temp_dir,
+                                    cancel_event=cancel_event,
+                                )
                         checkpoint.save_page(task.page_number, sub_results)
                         page_results.extend(sub_results)
                         processed += 1
@@ -455,6 +478,31 @@ class ConversionJobRunner:
             owns_backend = True
             return shared_backend
 
+        def recover_gpu_backend() -> OcrBackend | None:
+            nonlocal engine_mgr, shared_backend, owns_backend
+            if engine_mgr is None:
+                return None
+            if engine_mgr.is_vllm_ready(timeout_s=2.0):
+                return None
+            self._emit(
+                progress_cb,
+                "status_update",
+                phase="engine_boot",
+                message="AI 엔진 연결 끊김 감지 — 엔진을 자동으로 다시 켜는 중...",
+            )
+            if owns_backend and isinstance(shared_backend, WslPaddleOcrClient):
+                shared_backend.close()
+            if self._injected_backend is None:
+                shared_backend = None
+                owns_backend = False
+                return ensure_gpu_backend()
+            sig_ensure = inspect.signature(engine_mgr.ensure_ready)
+            if "status_cb" in sig_ensure.parameters:
+                engine_mgr.ensure_ready(cancel_event=cancel_event, status_cb=None)
+            else:
+                engine_mgr.ensure_ready(cancel_event=cancel_event)
+            return shared_backend
+
         summaries: list[JobSummary] = []
         total_files = len(inputs)
 
@@ -471,6 +519,7 @@ class ConversionJobRunner:
                         progress_cb,
                         ensure_gpu_backend,
                         cancel_event=cancel_event,
+                        recover_gpu_backend=recover_gpu_backend,
                     )
                 )
         finally:

@@ -11,10 +11,12 @@ from pdf_to_md.config import ConversionOptions, is_c_drive_path
 from pdf_to_md.gpu_monitor import GpuStats
 from pdf_to_md.gui import (
     MainWindow,
+    SingleInstanceBridge,
     create_app_icon,
     filter_supported_paths,
     format_elapsed,
     format_eta,
+    notify_existing_instance,
 )
 from pdf_to_md.pipeline import JobSummary
 
@@ -218,3 +220,41 @@ def test_gui_displays_live_gpu_badge_boot_status_and_page_preview(qapp, tmp_path
     win.close()
     win.deleteLater()
     qapp.processEvents()
+
+
+def test_single_instance_wakeup_screen_snap_and_idle_close_safety(qapp, monkeypatch, tmp_path: Path):
+    shutdown_calls: list[int] = []
+    monkeypatch.setattr(MainWindow, "_default_shutdown_engine", lambda self: shutdown_calls.append(1))
+
+    win = MainWindow()
+    win.show()
+    # Push window far off-screen as if DisplayPort disconnected/reconnected
+    win.move(-32000, -32000)
+    win.hide()
+
+    test_pipe = f"pdf_to_md_test_pipe_{os.getpid()}"
+    bridge = SingleInstanceBridge(server_name=test_pipe)
+    bridge.show_requested.connect(win.restore_and_raise)
+    assert bridge.start() is True
+
+    sample_pdf = tmp_path / "wakeup_book.pdf"
+    sample_pdf.write_bytes(b"%PDF")
+    assert notify_existing_instance(server_name=test_pipe, paths=[str(sample_pdf)]) is True
+    for _ in range(10):
+        qapp.processEvents()
+        time.sleep(0.02)
+
+    assert win.isVisible() is True
+    screen = QtWidgets.QApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        assert win.x() >= avail.left() - 20
+        assert win.y() >= avail.top() - 20
+    assert sample_pdf.resolve() in win._queued_paths
+
+    bridge.close()
+    # Closing an idle window that never started conversion must NOT shut down shared WSL engine!
+    win.close()
+    win.deleteLater()
+    qapp.processEvents()
+    assert shutdown_calls == []

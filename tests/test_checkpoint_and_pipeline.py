@@ -204,3 +204,52 @@ def test_cancel_event_stops_mid_batch_and_saves_checkpoint(tmp_path: Path):
     assert summary.processed_pages == 1
     assert summary.output_md is not None and summary.output_md.exists()
 
+
+def test_pipeline_self_heals_when_vllm_disconnects_mid_batch(tmp_path: Path):
+    img_dir = tmp_path / "scan_self_heal"
+    img_dir.mkdir()
+    for name in ("p1.png", "p2.png"):
+        im = Image.new("RGB", (600, 900), "white")
+        for x in range(100, 300):
+            for y in range(100, 300):
+                im.putpixel((x, y), (10, 10, 10))
+        im.save(img_dir / name)
+
+    state = {"vllm_up": True, "restarts": 0, "p2_attempts": 0}
+
+    class FlakyEngineMgr:
+        def is_vllm_ready(self, timeout_s: float = 2.0) -> bool:
+            return state["vllm_up"]
+
+        def ensure_ready(self, cancel_event=None, status_cb=None) -> bool:
+            state["restarts"] += 1
+            state["vllm_up"] = True
+            return True
+
+        def shutdown(self, terminate_wsl: bool = True) -> None:
+            state["vllm_up"] = False
+
+    class DisconnectingBackend(FakeOcrBackend):
+        def process_page(self, image_path: Path, page_number: int, options: ConversionOptions):
+            if page_number == 2:
+                state["p2_attempts"] += 1
+                if state["p2_attempts"] == 1:
+                    state["vllm_up"] = False
+                    raise RuntimeError("Connection refused to 127.0.0.1:8000")
+            return super().process_page(image_path, page_number, options)
+
+    opts = ConversionOptions(
+        include_frontmatter=False,
+        cache_dir=tmp_path / "cache",
+        temp_dir=tmp_path / "temp",
+    )
+    runner = ConversionJobRunner(
+        ocr_backend=DisconnectingBackend(),
+        engine_manager=FlakyEngineMgr(),  # type: ignore[arg-type]
+    )
+    summary = runner.convert_file(img_dir, opts)
+    assert summary.failed_pages == []
+    assert summary.processed_pages == 2
+    assert state["restarts"] == 1
+    assert state["p2_attempts"] == 2
+

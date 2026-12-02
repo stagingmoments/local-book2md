@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
 from pdf_to_md.config import (
     APP_ROOT,
@@ -27,9 +27,92 @@ from pdf_to_md.wsl_engine import WslEngineManager
 
 SUPPORTED_FILE_EXTS = {".pdf", ".docx"}
 DEFAULT_ICON_PATH = APP_ROOT / "assets" / "app_icon.ico"
+SINGLE_INSTANCE_SERVER_NAME = "pdf_to_markdown_app_instance_v1"
 
 # Keep references to retiring worker threads on abrupt window close so Qt never aborts on running QThread.
 _RETIRING_WORKERS: list[QtCore.QThread] = []
+
+
+def notify_existing_instance(server_name: str = SINGLE_INSTANCE_SERVER_NAME, paths: list[str] | None = None) -> bool:
+    """If another GUI instance is listening, ask it to come to the front (and optionally queue paths)."""
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(server_name)
+    if not sock.waitForConnected(350):
+        return False
+    try:
+        payload = {"cmd": "SHOW", "paths": paths or []}
+        import json
+
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        sock.write(data)
+        sock.flush()
+        QtCore.QCoreApplication.processEvents()
+        sock.waitForBytesWritten(350)
+        QtCore.QCoreApplication.processEvents()
+        sock.waitForDisconnected(150)
+        return True
+    finally:
+        sock.disconnectFromServer()
+
+
+class SingleInstanceBridge(QtCore.QObject):
+    """Local IPC server that brings the existing window to the foreground on second launch."""
+
+    show_requested = QtCore.Signal(list)
+
+    def __init__(self, server_name: str = SINGLE_INSTANCE_SERVER_NAME, parent: QtCore.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._server_name = server_name
+        self._server = QtNetwork.QLocalServer(self)
+        self._server.newConnection.connect(self._on_new_connection)
+
+    def start(self) -> bool:
+        QtNetwork.QLocalServer.removeServer(self._server_name)
+        return self._server.listen(self._server_name)
+
+    def close(self) -> None:
+        if self._server.isListening():
+            self._server.close()
+        QtNetwork.QLocalServer.removeServer(self._server_name)
+
+    def _on_new_connection(self) -> None:
+        import json
+
+        while self._server.hasPendingConnections():
+            conn = self._server.nextPendingConnection()
+            if conn is None:
+                continue
+            state = {"buf": bytearray(), "done": False}
+
+            def _finish(c: QtNetwork.QLocalSocket = conn, st: dict = state) -> None:
+                if st["done"]:
+                    return
+                st["done"] = True
+                if c.bytesAvailable() > 0:
+                    st["buf"].extend(bytes(c.readAll()))
+                raw = bytes(st["buf"]).decode("utf-8", errors="replace").strip()
+                paths: list[Path] = []
+                if raw:
+                    try:
+                        msg = json.loads(raw.splitlines()[0])
+                        if isinstance(msg, dict):
+                            paths = [Path(p) for p in msg.get("paths", []) if p]
+                    except Exception:
+                        pass
+                self.show_requested.emit(paths)
+                c.disconnectFromServer()
+                c.deleteLater()
+
+            def _on_ready(c: QtNetwork.QLocalSocket = conn, st: dict = state) -> None:
+                st["buf"].extend(bytes(c.readAll()))
+                if b"\n" in st["buf"]:
+                    _finish(c, st)
+
+            conn.readyRead.connect(_on_ready)
+            conn.disconnected.connect(_finish)
+            QtCore.QTimer.singleShot(500, _finish)
+            if conn.bytesAvailable() > 0:
+                _on_ready()
 
 
 def format_elapsed(seconds: float) -> str:
@@ -260,11 +343,18 @@ class MainWindow(QtWidgets.QMainWindow):
         engine_shutdown_fn: Callable[[], None] | None = None,
         runner_factory: Callable[[], ConversionJobRunner] = ConversionJobRunner,
         gpu_monitor: GpuMonitor | None = None,
+        enable_tray: bool = False,
+        confirm_on_close: bool = False,
     ) -> None:
         super().__init__()
         self._engine_shutdown_fn = engine_shutdown_fn
         self._runner_factory = runner_factory
         self._gpu_monitor = gpu_monitor if gpu_monitor is not None else GpuMonitor(allow_cli_fallback=False)
+        self._confirm_on_close = confirm_on_close
+        self._force_closing = False
+        self._explicitly_hidden_to_tray = False
+        self._has_started_conversion = False
+        self._tray: QtWidgets.QSystemTrayIcon | None = None
         self._queued_paths: list[Path] = []
         self._item_map: dict[str, QtWidgets.QListWidgetItem] = {}
         self._worker: ConversionWorker | None = None
@@ -276,6 +366,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_logged_stage = ""
         self._phase_started_at = 0.0
         self._run_started_at = 0.0
+        self._cur_batch_idx = 0
+        self._cur_batch_total = 0
         self._cur_page = 0
         self._cur_total_pages = 0
         self._cur_eta_s: float | None = None
@@ -299,9 +391,125 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         self._apply_styles()
         self._sync_action_buttons()
+        self._connect_screen_watchers()
+        if enable_tray and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            self._setup_tray_icon()
 
     def _default_shutdown_engine(self) -> None:
         WslEngineManager(ConversionOptions()).shutdown(terminate_wsl=True)
+
+    def _connect_screen_watchers(self) -> None:
+        app = QtWidgets.QApplication.instance()
+        if not isinstance(app, QtGui.QGuiApplication):
+            return
+        app.screenAdded.connect(self._on_screen_added)
+        app.primaryScreenChanged.connect(self._schedule_screen_recheck)
+        for scr in app.screens():
+            scr.availableGeometryChanged.connect(self._schedule_screen_recheck)
+
+    def _schedule_screen_recheck(self, *_args: object) -> None:
+        if not self._force_closing:
+            QtCore.QTimer.singleShot(400, self._on_screen_reconfigured)
+
+    def _on_screen_added(self, screen: QtGui.QScreen) -> None:
+        screen.availableGeometryChanged.connect(self._schedule_screen_recheck)
+        self._schedule_screen_recheck()
+
+    def _on_screen_reconfigured(self) -> None:
+        try:
+            if self._force_closing or self._explicitly_hidden_to_tray:
+                return
+            if not self.isVisible():
+                self.show()
+            self.ensure_within_screen()
+        except RuntimeError:
+            return
+
+    def ensure_within_screen(self) -> None:
+        """Snap window size and position back inside the active monitor bounds if pushed off-screen."""
+        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        if avail.width() < 320 or avail.height() < 240:
+            return
+
+        new_w = min(self.width(), max(self.minimumWidth(), avail.width() - 24))
+        new_h = min(self.height(), max(self.minimumHeight(), avail.height() - 24))
+        if (new_w, new_h) != (self.width(), self.height()):
+            self.resize(new_w, new_h)
+
+        fg = self.frameGeometry()
+        # Consider off-screen if the title/top area or bulk of window is outside available monitor area
+        out_of_bounds = (
+            fg.right() < avail.left() + 120
+            or fg.left() > avail.right() - 120
+            or fg.top() < avail.top() - 20
+            or fg.top() > avail.bottom() - 80
+        )
+        if out_of_bounds:
+            target_x = avail.left() + max(0, (avail.width() - self.width()) // 2)
+            target_y = avail.top() + max(0, (avail.height() - self.height()) // 2)
+            self.move(target_x, target_y)
+
+    def restore_and_raise(self, extra_paths: list[Path] | None = None) -> None:
+        """Restore window visibility, pull back onto screen, bring to foreground, and optionally queue files."""
+        self._explicitly_hidden_to_tray = False
+        self.setWindowState(self.windowState() & ~QtCore.Qt.WindowState.WindowMinimized)
+        if not self.isVisible():
+            self.show()
+        if not self.isMaximized():
+            self.showNormal()
+        self.ensure_within_screen()
+        self.raise_()
+        self.activateWindow()
+        if extra_paths and not (self._worker is not None and self._worker.isRunning()):
+            self.add_paths(extra_paths)
+
+    def hide_to_tray(self) -> None:
+        """Hide main window while keeping active batch conversion running safely in the background."""
+        self._explicitly_hidden_to_tray = True
+        self.hide()
+        if self._tray is not None and self._tray.isVisible():
+            self._tray.showMessage(
+                "PDF to Markdown 변환기",
+                "창만 숨기고 백그라운드에서 계속 변환 중입니다. 시계 옆 아이콘이나 바탕화면 아이콘을 누르면 다시 열립니다.",
+                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                3500,
+            )
+
+    def _setup_tray_icon(self) -> None:
+        icon = self.windowIcon()
+        if icon.isNull() and DEFAULT_ICON_PATH.exists():
+            icon = QtGui.QIcon(str(DEFAULT_ICON_PATH))
+        tray = QtWidgets.QSystemTrayIcon(icon, self)
+        tray.setToolTip("PDF to Markdown 로컬 변환기 (대기 중)")
+
+        menu = QtWidgets.QMenu(self)
+        act_open = menu.addAction("창 열기 (화면 앞으로 가져오기)")
+        act_open.triggered.connect(lambda: self.restore_and_raise())
+        menu.addSeparator()
+        act_quit = menu.addAction("종료")
+        act_quit.triggered.connect(self._request_full_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QtWidgets.QSystemTrayIcon.ActivationReason.Trigger,
+            QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_and_raise()
+
+    def _request_full_quit(self) -> None:
+        self.restore_and_raise()
+        self.close()
+
+    def _update_tray_tooltip(self, text: str) -> None:
+        if self._tray is not None:
+            self._tray.setToolTip(f"PDF to Markdown 변환기 — {text}")
 
     def _build_ui(self) -> None:
         scroll = QtWidgets.QScrollArea()
@@ -749,6 +957,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         self._cancel_event.clear()
+        self._has_started_conversion = True
         self.bar_batch.setValue(0)
         self.bar_page.setValue(0)
         now = time.monotonic()
@@ -862,9 +1071,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log_box.appendPlainText("중단 요청됨 — 진행 중인 작업을 안전하게 멈춥니다...")
 
     def _on_batch_progress(self, idx: int, total: int, src: str) -> None:
+        self._cur_batch_idx = idx
+        self._cur_batch_total = total
         self.lbl_batch_progress.setText(f"전체 진행: {idx} / {total}권 ({Path(src).name})")
         pct = int((max(0, idx - 1) / max(1, total)) * 100)
         self.bar_batch.setValue(pct)
+        self._update_tray_tooltip(f"{idx}/{total}권 준비 중 ({Path(src).name})")
 
     def _on_page_progress(self, page: int, total_pages: int, status: str, eta_s: object) -> None:
         self._cur_page = page
@@ -881,6 +1093,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_page_progress.setText(f"페이지 진행: {page} / {total_pages}쪽 ({status})")
             self.bar_page.setValue(int((page / total_pages) * 100))
         self.lbl_eta.setText(f"예상 남은 시간: {format_eta(self._cur_eta_s)} · 경과 {total_txt}")
+        batch_prefix = f"{self._cur_batch_idx}/{self._cur_batch_total}권 · " if self._cur_batch_total else ""
+        self._update_tray_tooltip(f"{batch_prefix}{page}/{total_pages}쪽 진행 중")
 
     def _on_item_status(self, src_str: str, status_text: str) -> None:
         item = self._item_map.get(src_str)
@@ -914,6 +1128,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_engine_badge.setText("엔진 유지됨 (설정됨)")
         self.lbl_engine_badge.setObjectName("BadgeIdle")
         self.lbl_engine_badge.style().polish(self.lbl_engine_badge)
+        self._update_tray_tooltip("변환 완료 (대기 중)")
+        if self._explicitly_hidden_to_tray:
+            self.restore_and_raise()
         self._sync_action_buttons()
 
     def _on_failed_batch(self, error_msg: str) -> None:
@@ -923,6 +1140,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_engine_badge.setText("오류 종료")
         self.lbl_engine_badge.setObjectName("BadgeIdle")
         self.lbl_engine_badge.style().polish(self.lbl_engine_badge)
+        self._update_tray_tooltip("오류 발생")
+        if self._explicitly_hidden_to_tray:
+            self.restore_and_raise()
         self._sync_action_buttons()
         QtWidgets.QMessageBox.critical(self, "변환 오류", error_msg)
 
@@ -931,11 +1151,37 @@ class MainWindow(QtWidgets.QMainWindow):
             os.startfile(str(self._last_output_dir))  # type: ignore[attr-defined]
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        worker = self._worker
+        is_running = worker is not None and worker.isRunning()
+
+        if is_running and self._confirm_on_close and not self._force_closing:
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("변환 진행 중")
+            box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+            box.setText("현재 문서 변환 작업이 진행 중입니다.\n어떻게 하시겠습니까?")
+            btn_hide = None
+            if self._tray is not None:
+                btn_hide = box.addButton("창만 숨기고 계속 변환", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            btn_stop = box.addButton("변환 중단 후 종료", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+            btn_keep = box.addButton("취소 (창 유지)", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_hide if btn_hide is not None else btn_keep)
+            box.exec()
+            clicked = box.clickedButton()
+            if btn_hide is not None and clicked == btn_hide:
+                self.hide_to_tray()
+                event.ignore()
+                return
+            if clicked != btn_stop:
+                event.ignore()
+                return
+
+        self._force_closing = True
+        if self._tray is not None:
+            self._tray.hide()
         self.hide()
         self._stop_live_telemetry()
         self._gpu_monitor.close()
-        worker = self._worker
-        if worker is not None and worker.isRunning():
+        if is_running and worker is not None:
             self._cancel_event.set()
             if not worker.wait(1500):
                 _RETIRING_WORKERS.append(worker)
@@ -948,19 +1194,34 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._engine_shutdown_fn()
             except Exception:
                 pass
-        else:
+        elif self._has_started_conversion and (self.chk_auto_shutdown.isChecked() or is_running):
             threading.Thread(target=self._default_shutdown_engine, name="wsl-close-shutdown", daemon=False).start()
         event.accept()
+        app = QtWidgets.QApplication.instance()
+        if app is not None and not app.quitOnLastWindowClosed():
+            app.quit()
 
 
 def main() -> int:
     enforce_non_c_env()
     create_app_icon(DEFAULT_ICON_PATH)
     app = QtWidgets.QApplication(sys.argv)
+    cli_paths = [a for a in sys.argv[1:] if a and not a.startswith("-")]
+    if notify_existing_instance(paths=cli_paths):
+        return 0
+
+    app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(QtGui.QIcon(str(DEFAULT_ICON_PATH)))
-    win = MainWindow()
+    win = MainWindow(enable_tray=True, confirm_on_close=True)
+    ipc_bridge = SingleInstanceBridge()
+    ipc_bridge.show_requested.connect(win.restore_and_raise)
+    ipc_bridge.start()
+    if cli_paths:
+        win.add_paths([Path(p) for p in cli_paths])
     win.show()
+    win.ensure_within_screen()
     rc = app.exec()
+    ipc_bridge.close()
     del win
     return rc
 
