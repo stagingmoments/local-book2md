@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import IO, Callable
+
+from pdf_to_md.config import APP_ROOT, ConversionOptions, win_to_wsl_path
+
+
+def summarize_vllm_log_stage(log_path: Path) -> str:
+    """Translate the tail of vllm_daemon.log into a concise Korean startup status."""
+    default_msg = "WSL2 리눅스 및 AI 엔진 시동 중..."
+    if not log_path.exists():
+        return default_msg
+    try:
+        size = log_path.stat().st_size
+        if size == 0:
+            return default_msg
+        with log_path.open("rb") as fh:
+            if size > 8192:
+                fh.seek(-8192, 2)
+            tail = fh.read().decode("utf-8", errors="replace").lower()
+    except Exception:
+        return default_msg
+
+    if "application startup complete" in tail or "uvicorn running" in tail:
+        return "AI 엔진 서버 최종 연결 확인 중..."
+    if "capturing cuda" in tail or "cuda graph" in tail or "torch.compile" in tail or "compile" in tail:
+        return "그래픽카드 고속 연산 최적화(그래프 구성) 중..."
+    if "loading weights" in tail or "safetensors" in tail or "starting to load model" in tail or "checkpoint" in tail:
+        return "글자 인식 AI 모델(1.8GB) 그래픽카드에 불러오는 중..."
+    if "initializing" in tail or "api server" in tail or "vllm" in tail:
+        return "AI 엔진 초기 환경 구성 중..."
+    return default_msg
+
+
+class WslEngineManager:
+    """Manages on-demand startup and clean shutdown of vLLM inside the D: WSL2 instance."""
+
+    def __init__(self, options: ConversionOptions) -> None:
+        self.options = options
+        self._daemon_proc: subprocess.Popen | None = None
+        self._log_handle: IO[str] | None = None
+        self._started_by_us = False
+
+    def is_vllm_ready(self, timeout_s: float = 2.0) -> bool:
+        """Return True iff vLLM responds 200 AND serves the exact configured model."""
+        url = self.options.vllm_url.rstrip("/") + "/models"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+                if resp.status != 200:
+                    return False
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return False
+
+        models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+        if self.options.vllm_model in models:
+            return True
+        if models:
+            raise RuntimeError(
+                f"Port 8000 is occupied by incompatible model(s) {models}; expected '{self.options.vllm_model}'."
+            )
+        return False
+
+    def _read_log_tail(self, max_chars: int = 800) -> str:
+        log_path = Path(self.options.temp_dir) / "vllm_daemon.log"
+        if not log_path.exists():
+            return ""
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+            return text[-max_chars:].strip()
+        except Exception:
+            return ""
+
+    def start_vllm(self) -> None:
+        """Launch the vLLM server inside WSL2 with log capture and without opening a console."""
+        if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+            return
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        Path(self.options.temp_dir).mkdir(parents=True, exist_ok=True)
+        log_path = Path(self.options.temp_dir) / "vllm_daemon.log"
+        self._log_handle = log_path.open("w", encoding="utf-8", errors="replace", buffering=1)
+
+        repo_script = APP_ROOT / "scripts" / "wsl" / "run_vllm_fg.sh"
+        stop_script = APP_ROOT / "scripts" / "wsl" / "stop_vllm.sh"
+        if repo_script.exists():
+            script_wsl = win_to_wsl_path(repo_script)
+            stop_sync = ""
+            if stop_script.exists():
+                stop_wsl = win_to_wsl_path(stop_script)
+                stop_sync = f"tr -d '\\r' < '{stop_wsl}' > /root/book_ocr_workspace/stop_vllm.sh && chmod +x /root/book_ocr_workspace/stop_vllm.sh && "
+            run_cmd = (
+                f"mkdir -p /root/book_ocr_workspace && {stop_sync}"
+                f"tr -d '\\r' < '{script_wsl}' > /root/book_ocr_workspace/run_vllm_fg.sh && "
+                "chmod +x /root/book_ocr_workspace/run_vllm_fg.sh && "
+                "exec /root/book_ocr_workspace/run_vllm_fg.sh"
+            )
+            cmd = ["wsl", "-d", self.options.wsl_distro, "--", "bash", "-c", run_cmd]
+        else:
+            cmd = [
+                "wsl",
+                "-d",
+                self.options.wsl_distro,
+                "--",
+                "bash",
+                "/root/book_ocr_workspace/run_vllm_fg.sh",
+            ]
+
+        self._started_by_us = True
+        self._daemon_proc = subprocess.Popen(
+            cmd,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            creationflags=creation_flags,
+        )
+
+    def wait_until_ready(
+        self,
+        timeout_s: float = 300.0,
+        poll_interval_s: float = 1.0,
+        cancel_event: threading.Event | None = None,
+        status_cb: Callable[[str, float], None] | None = None,
+    ) -> None:
+        """Wait until vLLM responds with the expected model or raise on cancel/exit/timeout."""
+        start_t = time.monotonic()
+        deadline = start_t + timeout_s
+        log_path = Path(self.options.temp_dir) / "vllm_daemon.log"
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("vLLM startup cancelled by user")
+            if self.is_vllm_ready(timeout_s=2.0):
+                return
+            if self._daemon_proc is not None and self._daemon_proc.poll() is not None:
+                tail = self._read_log_tail()
+                raise RuntimeError(
+                    f"vLLM WSL process exited early (code {self._daemon_proc.returncode}). {tail}".strip()
+                )
+            if status_cb is not None:
+                try:
+                    stage = summarize_vllm_log_stage(log_path)
+                    status_cb(stage, max(0.0, time.monotonic() - start_t))
+                except Exception:
+                    pass
+            time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
+
+        tail = self._read_log_tail()
+        raise TimeoutError(f"vLLM server did not become ready within {timeout_s:.0f}s. {tail}".strip())
+
+    def ensure_ready(
+        self,
+        timeout_s: float = 300.0,
+        cancel_event: threading.Event | None = None,
+        status_cb: Callable[[str, float], None] | None = None,
+    ) -> bool:
+        """Ensure vLLM is ready; cleans up WSL/VRAM immediately if startup fails or is cancelled."""
+        if self.is_vllm_ready():
+            return False
+        self.start_vllm()
+        try:
+            self.wait_until_ready(timeout_s=timeout_s, cancel_event=cancel_event, status_cb=status_cb)
+            return True
+        except BaseException:
+            self.shutdown(terminate_wsl=True)
+            raise
+
+    def shutdown(self, terminate_wsl: bool = True) -> None:
+        """Stop vLLM cleanly and optionally terminate the WSL2 distro to reclaim 100% VRAM/RAM."""
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.run(
+                [
+                    "wsl",
+                    "-d",
+                    self.options.wsl_distro,
+                    "--",
+                    "bash",
+                    "/root/book_ocr_workspace/stop_vllm.sh",
+                ],
+                capture_output=True,
+                creationflags=creation_flags,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+        if self._daemon_proc is not None:
+            try:
+                self._daemon_proc.terminate()
+                self._daemon_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self._daemon_proc.kill()
+                except Exception:
+                    pass
+            self._daemon_proc = None
+
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            except Exception:
+                pass
+            self._log_handle = None
+
+        if terminate_wsl:
+            try:
+                subprocess.run(
+                    ["wsl", "-t", self.options.wsl_distro],
+                    capture_output=True,
+                    creationflags=creation_flags,
+                    timeout=20,
+                )
+            except Exception:
+                pass
+        self._started_by_us = False

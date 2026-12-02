@@ -1,0 +1,6 @@
+wsl_ocr/
+cache/
+temp/
+.venv/
+*_md/
+*.pdf

@@ -1,0 +1,969 @@
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from PIL import Image, ImageDraw, ImageFont
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from pdf_to_md.config import (
+    APP_ROOT,
+    DEFAULT_MAX_SIDE,
+    DEFAULT_SAFE_OUTPUT_ROOT,
+    MAX_MAX_SIDE,
+    MIN_MAX_SIDE,
+    ConversionOptions,
+    clamp_max_side,
+    enforce_non_c_env,
+)
+from pdf_to_md.gpu_monitor import GpuMonitor, GpuStats
+from pdf_to_md.pipeline import ConversionJobRunner, JobSummary
+from pdf_to_md.preprocess import collect_image_folder
+from pdf_to_md.wsl_engine import WslEngineManager
+
+SUPPORTED_FILE_EXTS = {".pdf", ".docx"}
+DEFAULT_ICON_PATH = APP_ROOT / "assets" / "app_icon.ico"
+
+# Keep references to retiring worker threads on abrupt window close so Qt never aborts on running QThread.
+_RETIRING_WORKERS: list[QtCore.QThread] = []
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds into a compact Korean duration string."""
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec}초"
+    mins, rem_sec = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}분 {rem_sec}초" if rem_sec else f"{mins}분"
+    hours, rem_min = divmod(mins, 60)
+    return f"{hours}시간 {rem_min}분" if rem_min else f"{hours}시간"
+
+
+def format_eta(seconds: float | None) -> str:
+    """Format remaining seconds into an easy-to-read Korean ETA string."""
+    if seconds is None:
+        return "계산 중..."
+    sec = max(0, int(round(seconds)))
+    if sec == 0:
+        return "곧 완료"
+    if sec < 60:
+        return f"약 {sec}초"
+    mins, rem_sec = divmod(sec, 60)
+    if mins < 60:
+        return f"약 {mins}분 {rem_sec}초" if rem_sec else f"약 {mins}분"
+    hours, rem_min = divmod(mins, 60)
+    return f"약 {hours}시간 {rem_min}분" if rem_min else f"약 {hours}시간"
+
+
+def filter_supported_paths(paths: list[Path | str], existing: list[Path] | None = None) -> list[Path]:
+    """Filter dropped/selected paths to supported .pdf/.docx files and non-empty image folders."""
+    seen: set[Path] = {p.resolve() for p in (existing or [])}
+    accepted: list[Path] = []
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            continue
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        if p.is_dir():
+            if not collect_image_folder(p):
+                continue
+            seen.add(rp)
+            accepted.append(rp)
+        elif p.is_file() and p.suffix.lower() in SUPPORTED_FILE_EXTS:
+            seen.add(rp)
+            accepted.append(rp)
+    return accepted
+
+
+def create_app_icon(icon_path: Path = DEFAULT_ICON_PATH) -> Path:
+    """Generate a crisp multi-size PDF-to-Markdown application .ico file."""
+    icon_path.parent.mkdir(parents=True, exist_ok=True)
+    size = 256
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    draw.rounded_rectangle([12, 12, 244, 244], radius=48, fill=(37, 99, 235, 255))
+    draw.rounded_rectangle([54, 42, 186, 206], radius=16, fill=(255, 255, 255, 255))
+    draw.polygon([(148, 42), (186, 80), (148, 80)], fill=(191, 219, 254, 255))
+    draw.rounded_rectangle([74, 88, 164, 102], radius=5, fill=(148, 163, 184, 255))
+    draw.rounded_rectangle([74, 114, 150, 128], radius=5, fill=(148, 163, 184, 255))
+    draw.rounded_rectangle([114, 146, 226, 214], radius=18, fill=(16, 185, 129, 255))
+
+    try:
+        font = ImageFont.truetype("arialbd.ttf", 40)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.text((137, 158), "MD", fill=(255, 255, 255, 255), font=font)
+
+    img.save(icon_path, format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
+    return icon_path
+
+
+class QueueListWidget(QtWidgets.QListWidget):
+    """List widget accepting drag-and-drop for multiple files and folders."""
+
+    paths_dropped = QtCore.Signal(list)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.DropOnly)
+        self.setAlternatingRowColors(True)
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        local_paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if local_paths:
+            self.paths_dropped.emit(local_paths)
+            event.acceptProposedAction()
+
+
+class ConversionWorker(QtCore.QThread):
+    """Background worker executing ConversionJobRunner without freezing the UI."""
+
+    batch_progress = QtCore.Signal(int, int, str)
+    page_progress = QtCore.Signal(int, int, str, object)
+    status_update = QtCore.Signal(str, str)
+    item_status = QtCore.Signal(str, str)
+    log_message = QtCore.Signal(str)
+    finished_batch = QtCore.Signal(list)
+    failed_batch = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        inputs: list[Path],
+        options: ConversionOptions,
+        cancel_event: threading.Event,
+        runner_factory: Callable[[], ConversionJobRunner] = ConversionJobRunner,
+    ) -> None:
+        super().__init__()
+        self.inputs = inputs
+        self.options = options
+        self.cancel_event = cancel_event
+        self._runner_factory = runner_factory
+
+    def run(self) -> None:
+        runner = self._runner_factory()
+        current_file_start = time.perf_counter()
+        last_page_t = current_file_start
+        ocr_page_durations: list[float] = []
+
+        def on_progress(event: str, payload: dict) -> None:
+            nonlocal current_file_start, last_page_t
+            if event == "batch_item":
+                idx = int(payload["index"])
+                total = int(payload["total"])
+                src = str(payload["source"])
+                current_file_start = time.perf_counter()
+                last_page_t = current_file_start
+                ocr_page_durations.clear()
+                self.batch_progress.emit(idx, total, src)
+                self.item_status.emit(src, "변환 중...")
+                self.log_message.emit(f"[{idx}/{total}] 시작: {Path(src).name}")
+            elif event == "c_drive_redirect":
+                self.log_message.emit(
+                    f"※ C 드라이브 용량 보호를 위해 결과를 {payload['out_dir']} 에 저장합니다."
+                )
+            elif event == "file_start":
+                total_p = int(payload["total_pages"])
+                self.page_progress.emit(0, total_p, "준비 중", None)
+                self.status_update.emit("file_start", f"총 {total_p}쪽 작업 준비 중...")
+            elif event == "status_update":
+                phase = str(payload.get("phase") or "")
+                msg = str(payload.get("message") or "")
+                self.status_update.emit(phase, msg)
+            elif event == "page_done":
+                now = time.perf_counter()
+                dt = now - last_page_t
+                last_page_t = now
+                p = int(payload["page"])
+                total_p = int(payload["total_pages"])
+                cached = bool(payload.get("cached", False))
+                dur_val = payload.get("duration_s")
+                preview = str(payload.get("preview") or "").strip()
+                if not cached and dt > 0.15:
+                    ocr_page_durations.append(dt)
+                eta_s: float | None = None
+                remaining = max(0, total_p - p)
+                if remaining == 0:
+                    eta_s = 0.0
+                elif ocr_page_durations:
+                    recent = ocr_page_durations[-10:]
+                    eta_s = (sum(recent) / len(recent)) * remaining
+                status_tag = "캐시됨" if cached else "완료"
+                self.page_progress.emit(p, total_p, status_tag, eta_s)
+
+                dur_note = ""
+                if not cached and isinstance(dur_val, (int, float)):
+                    dur_note = f" ({float(dur_val):.1f}초)"
+                preview_note = f' | "{preview}"' if preview else ""
+                if cached:
+                    self.log_message.emit(f"  [{p}/{total_p}] 캐시에서 불러옴{preview_note}")
+                else:
+                    self.log_message.emit(f"  [{p}/{total_p}] 완료{dur_note}{preview_note}")
+
+        try:
+            summaries = runner.convert_batch(
+                self.inputs,
+                options=self.options,
+                progress_cb=on_progress,
+                cancel_event=self.cancel_event,
+            )
+            for s in summaries:
+                src_str = str(s.source_path)
+                if s.error:
+                    self.item_status.emit(src_str, f"실패 ({s.error})")
+                    self.log_message.emit(f"오류: {s.source_path.name} -> {s.error}")
+                elif s.cancelled:
+                    self.item_status.emit(src_str, f"중단됨 ({s.processed_pages}/{s.total_pages}쪽)")
+                    self.log_message.emit(f"중단됨: {s.source_path.name} (이어하기 캐시 저장됨)")
+                elif s.failed_pages:
+                    self.item_status.emit(src_str, f"부분 완료 (실패 쪽: {s.failed_pages})")
+                    self.log_message.emit(f"부분 완료: {s.source_path.name} -> {s.output_md}")
+                else:
+                    self.item_status.emit(src_str, f"완료 ({s.elapsed_s:.1f}초)")
+                    self.log_message.emit(f"완료: {s.source_path.name} -> {s.output_md}")
+            self.finished_batch.emit(summaries)
+        except Exception as exc:
+            self.failed_batch.emit(f"{type(exc).__name__}: {exc}")
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    """Desktop GUI for local PDF, scanned book, image folder, and DOCX to Markdown conversion."""
+
+    _gpu_stats_ready = QtCore.Signal(object)
+
+    def __init__(
+        self,
+        engine_shutdown_fn: Callable[[], None] | None = None,
+        runner_factory: Callable[[], ConversionJobRunner] = ConversionJobRunner,
+        gpu_monitor: GpuMonitor | None = None,
+    ) -> None:
+        super().__init__()
+        self._engine_shutdown_fn = engine_shutdown_fn
+        self._runner_factory = runner_factory
+        self._gpu_monitor = gpu_monitor if gpu_monitor is not None else GpuMonitor(allow_cli_fallback=False)
+        self._queued_paths: list[Path] = []
+        self._item_map: dict[str, QtWidgets.QListWidgetItem] = {}
+        self._worker: ConversionWorker | None = None
+        self._cancel_event = threading.Event()
+        self._last_output_dir: Path | None = None
+        self._gpu_poll_stop: threading.Event | None = None
+        self._active_phase = ""
+        self._phase_label = ""
+        self._last_logged_stage = ""
+        self._phase_started_at = 0.0
+        self._run_started_at = 0.0
+        self._cur_page = 0
+        self._cur_total_pages = 0
+        self._cur_eta_s: float | None = None
+
+        self._tick_timer = QtCore.QTimer(self)
+        self._tick_timer.setInterval(1000)
+        self._tick_timer.timeout.connect(self._on_heartbeat_tick)
+        self._gpu_stats_ready.connect(self._on_gpu_stats_ready)
+
+        self.setWindowTitle("PDF to Markdown 로컬 변환기")
+        self.setMinimumSize(960, 720)
+        screen = QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(min(1560, max(960, avail.width() - 40)), min(1480, max(720, avail.height() - 60)))
+        else:
+            self.resize(1560, 1480)
+        if DEFAULT_ICON_PATH.exists():
+            self.setWindowIcon(QtGui.QIcon(str(DEFAULT_ICON_PATH)))
+
+        self._build_ui()
+        self._apply_styles()
+        self._sync_action_buttons()
+
+    def _default_shutdown_engine(self) -> None:
+        WslEngineManager(ConversionOptions()).shutdown(terminate_wsl=True)
+
+    def _build_ui(self) -> None:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.setCentralWidget(scroll)
+
+        central = QtWidgets.QWidget()
+        scroll.setWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(36, 32, 36, 32)
+        root.setSpacing(24)
+
+        header_row = QtWidgets.QHBoxLayout()
+        title_box = QtWidgets.QVBoxLayout()
+        title_lbl = QtWidgets.QLabel("PDF / 스캔북 → Markdown 변환기")
+        title_lbl.setObjectName("TitleLabel")
+        subtitle_lbl = QtWidgets.QLabel("vFlat 스캔 PDF · 디지털 PDF · 이미지 폴더 · Word(.docx) 로컬 일괄 변환")
+        subtitle_lbl.setObjectName("SubTitleLabel")
+        title_box.addWidget(title_lbl)
+        title_box.addWidget(subtitle_lbl)
+        header_row.addLayout(title_box, 1)
+
+        self.lbl_engine_badge = QtWidgets.QLabel("엔진 대기 중 (VRAM 점유 0%)")
+        self.lbl_engine_badge.setObjectName("BadgeIdle")
+        header_row.addWidget(self.lbl_engine_badge, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(header_row)
+
+        # 1. Queue Section
+        queue_group = QtWidgets.QGroupBox("1. 변환 대기열 (파일이나 폴더를 아래로 끌어다 놓으세요)")
+        queue_layout = QtWidgets.QVBoxLayout(queue_group)
+
+        self.queue_list = QueueListWidget()
+        self.queue_list.setMinimumHeight(230)
+        self.queue_list.paths_dropped.connect(self.add_paths)
+        queue_layout.addWidget(self.queue_list)
+
+        self.lbl_drop_hint = QtWidgets.QLabel("지원 형식: .pdf, .docx, 스캔 이미지 폴더 (.jpg/.png/.webp)")
+        self.lbl_drop_hint.setObjectName("HintLabel")
+        queue_layout.addWidget(self.lbl_drop_hint)
+
+        qbtn_row = QtWidgets.QHBoxLayout()
+        self.btn_add_files = QtWidgets.QPushButton("+ 파일 추가 (PDF / DOCX)")
+        self.btn_add_folder = QtWidgets.QPushButton("+ 이미지 폴더 추가")
+        self.btn_remove = QtWidgets.QPushButton("선택 삭제")
+        self.btn_clear = QtWidgets.QPushButton("목록 비우기")
+        self.btn_add_files.clicked.connect(self._on_add_files)
+        self.btn_add_folder.clicked.connect(self._on_add_folder)
+        self.btn_remove.clicked.connect(self.remove_selected_items)
+        self.btn_clear.clicked.connect(self.clear_queue)
+        for b in (self.btn_add_files, self.btn_add_folder, self.btn_remove, self.btn_clear):
+            qbtn_row.addWidget(b)
+        qbtn_row.addStretch(1)
+        queue_layout.addLayout(qbtn_row)
+        root.addWidget(queue_group)
+
+        # 2. Quality & Options Section
+        opt_group = QtWidgets.QGroupBox("2. 화질 · 테스트 · 저장 옵션")
+        opt_layout = QtWidgets.QVBoxLayout(opt_group)
+        opt_layout.setSpacing(16)
+
+        res_row = QtWidgets.QHBoxLayout()
+        res_row.addWidget(QtWidgets.QLabel("이미지 크기(긴 변):"))
+        self.btn_preset_fast = QtWidgets.QPushButton("빠름 (1800)")
+        self.btn_preset_rec = QtWidgets.QPushButton("권장 (2200 · 기본)")
+        self.btn_preset_hq = QtWidgets.QPushButton("고화질 (2400)")
+        self.btn_preset_fast.clicked.connect(lambda: self.slider_max_side.setValue(1800))
+        self.btn_preset_rec.clicked.connect(lambda: self.slider_max_side.setValue(2200))
+        self.btn_preset_hq.clicked.connect(lambda: self.slider_max_side.setValue(2400))
+        for b in (self.btn_preset_fast, self.btn_preset_rec, self.btn_preset_hq):
+            res_row.addWidget(b)
+
+        self.slider_max_side = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.slider_max_side.setRange(MIN_MAX_SIDE, MAX_MAX_SIDE)
+        self.slider_max_side.setSingleStep(100)
+        self.slider_max_side.setPageStep(100)
+        self.slider_max_side.setValue(DEFAULT_MAX_SIDE)
+        self.lbl_max_side_val = QtWidgets.QLabel(f"{DEFAULT_MAX_SIDE} px")
+        self.lbl_max_side_val.setMinimumWidth(128)
+        self.slider_max_side.valueChanged.connect(self._on_slider_changed)
+        res_row.addWidget(self.slider_max_side, 1)
+        res_row.addWidget(self.lbl_max_side_val)
+        opt_layout.addLayout(res_row)
+
+        res_hint = QtWidgets.QLabel("※ 글자가 작고 빽빽한 책은 높이고(2400), 빠른 속도를 원하면 낮추세요(1800).")
+        res_hint.setObjectName("HintLabel")
+        opt_layout.addWidget(res_hint)
+
+        tune_row = QtWidgets.QHBoxLayout()
+        self.chk_unwarp = QtWidgets.QCheckBox("종이 굽음 펴기 보정 (UVDoc)")
+        self.chk_unwarp.setChecked(False)
+        self.chk_unwarp.setToolTip("vFlat 스캔본은 꺼두는 것이 가장 선명합니다. 일반 사진으로 심하게 휘었을 때만 켜세요.")
+        tune_row.addWidget(self.chk_unwarp)
+
+        tune_row.addSpacing(36)
+        self.chk_test_range = QtWidgets.QCheckBox("일부 페이지만 시험 변환:")
+        self.chk_test_range.setChecked(False)
+        self.spin_page_start = QtWidgets.QSpinBox()
+        self.spin_page_start.setRange(1, 9999)
+        self.spin_page_start.setValue(1)
+        self.spin_page_start.setMinimumWidth(128)
+        self.spin_page_end = QtWidgets.QSpinBox()
+        self.spin_page_end.setRange(1, 9999)
+        self.spin_page_end.setValue(3)
+        self.spin_page_end.setMinimumWidth(128)
+        self.spin_page_start.setEnabled(False)
+        self.spin_page_end.setEnabled(False)
+        self.chk_test_range.toggled.connect(self.spin_page_start.setEnabled)
+        self.chk_test_range.toggled.connect(self.spin_page_end.setEnabled)
+
+        tune_row.addWidget(self.chk_test_range)
+        tune_row.addWidget(self.spin_page_start)
+        tune_row.addWidget(QtWidgets.QLabel("~"))
+        tune_row.addWidget(self.spin_page_end)
+        tune_row.addWidget(QtWidgets.QLabel("쪽"))
+        tune_row.addStretch(1)
+        opt_layout.addLayout(tune_row)
+
+        md_row = QtWidgets.QHBoxLayout()
+        self.chk_frontmatter = QtWidgets.QCheckBox("상단 요약 정보(Frontmatter) 포함")
+        self.chk_frontmatter.setChecked(True)
+        self.chk_dividers = QtWidgets.QCheckBox("눈에 보이는 페이지 구분선(---) 추가")
+        self.chk_dividers.setChecked(False)
+        self.chk_auto_shutdown = QtWidgets.QCheckBox("완료 후 GPU/WSL 자동 종료 (자원 0%)")
+        self.chk_auto_shutdown.setChecked(True)
+        md_row.addWidget(self.chk_frontmatter)
+        md_row.addWidget(self.chk_dividers)
+        md_row.addWidget(self.chk_auto_shutdown)
+        md_row.addStretch(1)
+        opt_layout.addLayout(md_row)
+
+        out_row = QtWidgets.QHBoxLayout()
+        self.radio_beside_source = QtWidgets.QRadioButton("원본 파일 옆 (<파일명>_md 폴더)")
+        self.radio_beside_source.setChecked(True)
+        self.radio_single_folder = QtWidgets.QRadioButton("지정 단일 폴더에 모으기:")
+        self.edit_output_dir = QtWidgets.QLineEdit(str(DEFAULT_SAFE_OUTPUT_ROOT))
+        self.edit_output_dir.setEnabled(False)
+        self.btn_browse_out = QtWidgets.QPushButton("폴더 선택...")
+        self.btn_browse_out.setEnabled(False)
+        self.radio_single_folder.toggled.connect(self.edit_output_dir.setEnabled)
+        self.radio_single_folder.toggled.connect(self.btn_browse_out.setEnabled)
+        self.btn_browse_out.clicked.connect(self._on_browse_output)
+
+        out_row.addWidget(self.radio_beside_source)
+        out_row.addWidget(self.radio_single_folder)
+        out_row.addWidget(self.edit_output_dir, 1)
+        out_row.addWidget(self.btn_browse_out)
+        opt_layout.addLayout(out_row)
+
+        root.addWidget(opt_group)
+
+        # 3. Progress Section
+        prog_group = QtWidgets.QGroupBox("3. 실시간 진행 현황")
+        prog_layout = QtWidgets.QVBoxLayout(prog_group)
+
+        batch_top = QtWidgets.QHBoxLayout()
+        self.lbl_batch_progress = QtWidgets.QLabel("전체 진행: 0 / 0권")
+        batch_top.addWidget(self.lbl_batch_progress, 1)
+        prog_layout.addLayout(batch_top)
+
+        self.bar_batch = QtWidgets.QProgressBar()
+        self.bar_batch.setRange(0, 100)
+        self.bar_batch.setValue(0)
+        prog_layout.addWidget(self.bar_batch)
+
+        page_top = QtWidgets.QHBoxLayout()
+        self.lbl_page_progress = QtWidgets.QLabel("페이지 진행: 대기 중")
+        self.lbl_eta = QtWidgets.QLabel("예상 남은 시간: --")
+        page_top.addWidget(self.lbl_page_progress, 1)
+        page_top.addWidget(self.lbl_eta)
+        prog_layout.addLayout(page_top)
+
+        self.bar_page = QtWidgets.QProgressBar()
+        self.bar_page.setRange(0, 100)
+        self.bar_page.setValue(0)
+        prog_layout.addWidget(self.bar_page)
+
+        self.log_box = QtWidgets.QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(500)
+        self.log_box.setMinimumHeight(170)
+        self.log_box.setMaximumHeight(250)
+        self.log_box.setPlaceholderText("작업 로그가 여기에 표시됩니다.")
+        prog_layout.addWidget(self.log_box)
+        root.addWidget(prog_group)
+
+        action_row = QtWidgets.QHBoxLayout()
+        self.btn_open_result = QtWidgets.QPushButton("결과 폴더 열기")
+        self.btn_open_result.setEnabled(False)
+        self.btn_open_result.clicked.connect(self._on_open_result)
+
+        self.btn_cancel = QtWidgets.QPushButton("변환 중단")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._on_cancel)
+
+        self.btn_start = QtWidgets.QPushButton("변환 시작")
+        self.btn_start.setObjectName("PrimaryButton")
+        self.btn_start.setMinimumHeight(76)
+        self.btn_start.setMinimumWidth(280)
+        self.btn_start.clicked.connect(self.start_conversion)
+
+        action_row.addWidget(self.btn_open_result)
+        action_row.addStretch(1)
+        action_row.addWidget(self.btn_cancel)
+        action_row.addWidget(self.btn_start)
+        root.addLayout(action_row)
+
+    def _apply_styles(self) -> None:
+        check_svg = (APP_ROOT / "assets" / "check_white.svg").as_posix()
+        self.setStyleSheet(
+            f"""
+            QMainWindow, QWidget {{
+                background-color: #F6F8FB;
+                color: #0F172A;
+                font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+                font-size: 20pt;
+            }}
+            QLabel, QCheckBox, QRadioButton {{
+                background-color: transparent;
+                spacing: 12px;
+            }}
+            QCheckBox::indicator {{
+                width: 24px;
+                height: 24px;
+                border: 2px solid #64748B;
+                border-radius: 5px;
+                background-color: #FFFFFF;
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: #2563EB;
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: #2563EB;
+                border: 2px solid #1D4ED8;
+                image: url("{check_svg}");
+            }}
+            QRadioButton::indicator {{
+                width: 24px;
+                height: 24px;
+                border: 2px solid #64748B;
+                border-radius: 14px;
+                background-color: #FFFFFF;
+            }}
+            QRadioButton::indicator:hover {{
+                border-color: #2563EB;
+            }}
+            QRadioButton::indicator:checked {{
+                border: 2px solid #1D4ED8;
+                background-color: qradialgradient(
+                    cx: 0.5, cy: 0.5, radius: 0.5, fx: 0.5, fy: 0.5,
+                    stop: 0 #2563EB, stop: 0.55 #2563EB, stop: 0.62 #FFFFFF, stop: 1 #FFFFFF
+                );
+            }}
+            QLabel#TitleLabel {{
+                font-size: 30pt;
+                font-weight: 700;
+                color: #0F172A;
+            }}
+            QLabel#SubTitleLabel, QLabel#HintLabel {{
+                color: #64748B;
+                font-size: 18pt;
+            }}
+            QLabel#BadgeIdle {{
+                background-color: #E2E8F0;
+                color: #334155;
+                border-radius: 20px;
+                padding: 10px 22px;
+                font-weight: 600;
+                font-size: 18pt;
+            }}
+            QLabel#BadgeActive {{
+                background-color: #DBEAFE;
+                color: #1D4ED8;
+                border-radius: 20px;
+                padding: 10px 22px;
+                font-weight: 600;
+                font-size: 18pt;
+            }}
+            QGroupBox {{
+                background-color: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 20px;
+                margin-top: 22px;
+                padding-top: 28px;
+                font-weight: 600;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 24px;
+                padding: 0 12px;
+                color: #1E293B;
+            }}
+            QListWidget, QPlainTextEdit, QLineEdit, QSpinBox {{
+                background-color: #FFFFFF;
+                border: 1px solid #CBD5E1;
+                border-radius: 12px;
+                padding: 8px;
+            }}
+            QPushButton {{
+                background-color: #F1F5F9;
+                border: 1px solid #CBD5E1;
+                border-radius: 12px;
+                padding: 12px 24px;
+                font-weight: 500;
+            }}
+            QPushButton:hover:enabled {{
+                background-color: #E2E8F0;
+            }}
+            QPushButton:disabled {{
+                color: #94A3B8;
+                background-color: #F8FAFC;
+            }}
+            QPushButton#PrimaryButton {{
+                background-color: #2563EB;
+                color: #FFFFFF;
+                border: none;
+                font-weight: 700;
+                font-size: 21pt;
+            }}
+            QPushButton#PrimaryButton:hover:enabled {{
+                background-color: #1D4ED8;
+            }}
+            QPushButton#PrimaryButton:disabled {{
+                background-color: #93C5FD;
+            }}
+            QProgressBar {{
+                border: 1px solid #CBD5E1;
+                border-radius: 12px;
+                text-align: center;
+                background-color: #F1F5F9;
+                height: 40px;
+            }}
+            QProgressBar::chunk {{
+                background-color: #2563EB;
+                border-radius: 10px;
+            }}
+            """
+        )
+
+    def _on_slider_changed(self, value: int) -> None:
+        snapped = clamp_max_side(round(value / 100) * 100)
+        if snapped != value:
+            self.slider_max_side.blockSignals(True)
+            self.slider_max_side.setValue(snapped)
+            self.slider_max_side.blockSignals(False)
+        self.lbl_max_side_val.setText(f"{snapped} px")
+
+    def _on_add_files(self) -> None:
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self,
+            "변환할 PDF 또는 Word 파일 선택",
+            str(APP_ROOT),
+            "문서 파일 (*.pdf *.docx);;모든 파일 (*.*)",
+        )
+        if files:
+            self.add_paths([Path(f) for f in files])
+
+    def _on_add_folder(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            "스캔 이미지가 들어 있는 폴더 선택",
+            str(APP_ROOT),
+        )
+        if folder:
+            self.add_paths([Path(folder)])
+
+    def _on_browse_output(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            "Markdown 결과를 모을 폴더 선택",
+            self.edit_output_dir.text() or str(APP_ROOT),
+        )
+        if folder:
+            self.edit_output_dir.setText(folder)
+
+    def add_paths(self, paths: list[Path]) -> None:
+        empty_dirs = [Path(p) for p in paths if Path(p).exists() and Path(p).is_dir() and not collect_image_folder(Path(p))]
+        for ed in empty_dirs:
+            self.log_box.appendPlainText(f"제외됨 (이미지 파일 없음): {ed.name}")
+
+        accepted = filter_supported_paths(paths, existing=self._queued_paths)
+        for p in accepted:
+            self._queued_paths.append(p)
+            kind_tag = "폴더" if p.is_dir() else p.suffix.lstrip(".").upper()
+            item = QtWidgets.QListWidgetItem(f"[{kind_tag}] {p.name} — 대기 중")
+            item.setToolTip(str(p))
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, str(p))
+            self.queue_list.addItem(item)
+            self._item_map[str(p)] = item
+        self._sync_action_buttons()
+
+    def remove_selected_items(self) -> None:
+        for item in self.queue_list.selectedItems():
+            path_str = item.data(QtCore.Qt.ItemDataRole.UserRole)
+            self._queued_paths = [p for p in self._queued_paths if str(p) != path_str]
+            self._item_map.pop(path_str, None)
+            row = self.queue_list.row(item)
+            self.queue_list.takeItem(row)
+        self._sync_action_buttons()
+
+    def clear_queue(self) -> None:
+        self.queue_list.clear()
+        self._queued_paths.clear()
+        self._item_map.clear()
+        self._sync_action_buttons()
+
+    def build_options(self) -> ConversionOptions:
+        page_range: tuple[int, int] | None = None
+        if self.chk_test_range.isChecked():
+            a = self.spin_page_start.value()
+            b = self.spin_page_end.value()
+            page_range = (min(a, b), max(a, b))
+
+        single_mode = self.radio_single_folder.isChecked()
+        out_dir = Path(self.edit_output_dir.text().strip()) if single_mode and self.edit_output_dir.text().strip() else None
+
+        return ConversionOptions(
+            use_doc_unwarping=self.chk_unwarp.isChecked(),
+            max_side=clamp_max_side(self.slider_max_side.value()),
+            include_page_dividers=self.chk_dividers.isChecked(),
+            include_frontmatter=self.chk_frontmatter.isChecked(),
+            output_dir_mode="single_folder" if single_mode else "beside_source",
+            output_dir=out_dir,
+            page_range=page_range,
+            auto_shutdown_engine=self.chk_auto_shutdown.isChecked(),
+        )
+
+    def _sync_action_buttons(self) -> None:
+        running = self._worker is not None and self._worker.isRunning()
+        has_items = len(self._queued_paths) > 0
+        self.btn_start.setEnabled(has_items and not running)
+        self.btn_cancel.setEnabled(running)
+        self.btn_add_files.setEnabled(not running)
+        self.btn_add_folder.setEnabled(not running)
+        self.btn_remove.setEnabled(not running and has_items)
+        self.btn_clear.setEnabled(not running and has_items)
+        self.btn_open_result.setEnabled(self._last_output_dir is not None and self._last_output_dir.exists())
+
+    def start_conversion(self) -> None:
+        if not self._queued_paths or (self._worker is not None and self._worker.isRunning()):
+            return
+        opts = self.build_options()
+        if opts.output_dir_mode == "single_folder" and opts.output_dir is None:
+            QtWidgets.QMessageBox.warning(self, "폴더 확인", "결과를 모을 대상 폴더를 지정해 주세요.")
+            return
+
+        self._cancel_event.clear()
+        self.bar_batch.setValue(0)
+        self.bar_page.setValue(0)
+        now = time.monotonic()
+        self._run_started_at = now
+        self._phase_started_at = now
+        self._active_phase = "starting"
+        self._phase_label = "문서 분석 및 엔진 준비 중..."
+        self._last_logged_stage = ""
+        self._cur_page = 0
+        self._cur_total_pages = 0
+        self._cur_eta_s = None
+        self.lbl_page_progress.setText("페이지 진행: 작업 시작 중... (경과 0초)")
+        self.lbl_eta.setText("예상 남은 시간: 계산 중... · 경과 0초")
+        self.log_box.clear()
+
+        self.lbl_engine_badge.setText("변환 실행 중 (필요 시 GPU 엔진 자동 기동)")
+        self.lbl_engine_badge.setObjectName("BadgeActive")
+        self.lbl_engine_badge.style().polish(self.lbl_engine_badge)
+
+        self._worker = ConversionWorker(
+            list(self._queued_paths),
+            opts,
+            self._cancel_event,
+            runner_factory=self._runner_factory,
+        )
+        self._worker.batch_progress.connect(self._on_batch_progress)
+        self._worker.page_progress.connect(self._on_page_progress)
+        self._worker.status_update.connect(self._on_status_update)
+        self._worker.item_status.connect(self._on_item_status)
+        self._worker.log_message.connect(self.log_box.appendPlainText)
+        self._worker.finished_batch.connect(self._on_finished_batch)
+        self._worker.failed_batch.connect(self._on_failed_batch)
+        self._start_live_telemetry()
+        self._worker.start()
+        self._sync_action_buttons()
+
+    def _start_live_telemetry(self) -> None:
+        self._stop_live_telemetry()
+        self._tick_timer.start()
+        stop_ev = threading.Event()
+        self._gpu_poll_stop = stop_ev
+
+        def poll_loop() -> None:
+            while not stop_ev.is_set():
+                stats = self._gpu_monitor.read_stats()
+                if stop_ev.is_set():
+                    break
+                if stats is not None:
+                    self._gpu_stats_ready.emit(stats)
+                stop_ev.wait(2.5)
+
+        threading.Thread(target=poll_loop, name="gui-gpu-telemetry", daemon=True).start()
+
+    def _stop_live_telemetry(self) -> None:
+        self._tick_timer.stop()
+        if self._gpu_poll_stop is not None:
+            self._gpu_poll_stop.set()
+            self._gpu_poll_stop = None
+
+    def _on_gpu_stats_ready(self, stats: object) -> None:
+        running = self._worker is not None and self._worker.isRunning()
+        if not running or not isinstance(stats, GpuStats):
+            return
+        self.lbl_engine_badge.setText(f"실행 중 · {stats.format_badge_suffix()}")
+
+    def _on_heartbeat_tick(self) -> None:
+        running = self._worker is not None and self._worker.isRunning()
+        if not running:
+            return
+        now = time.monotonic()
+        total_txt = format_elapsed(now - self._run_started_at)
+        phase_elapsed = now - self._phase_started_at
+        phase_txt = format_elapsed(phase_elapsed)
+
+        if self._active_phase == "engine_boot":
+            self.lbl_page_progress.setText(f"페이지 진행: {self._phase_label} (경과 {phase_txt})")
+            self.lbl_eta.setText(f"전체 경과: {total_txt} · 보통 1~2분 소요")
+        elif self._active_phase == "engine_shutdown":
+            self.lbl_page_progress.setText(f"페이지 진행: {self._phase_label} (경과 {phase_txt})")
+            self.lbl_eta.setText(f"전체 경과: {total_txt} · 마무리 중...")
+        elif self._active_phase == "saving":
+            self.lbl_page_progress.setText(f"페이지 진행: {self._phase_label} ({phase_txt})")
+            self.lbl_eta.setText(f"전체 경과: {total_txt} · 저장 중...")
+        elif self._cur_total_pages > 0:
+            self.lbl_page_progress.setText(
+                f"페이지 진행: {self._cur_page} / {self._cur_total_pages}쪽 ({phase_txt}째 처리 중)"
+            )
+            self.lbl_eta.setText(f"예상 남은 시간: {format_eta(self._cur_eta_s)} · 경과 {total_txt}")
+        else:
+            self.lbl_page_progress.setText(f"페이지 진행: {self._phase_label} (경과 {phase_txt})")
+            self.lbl_eta.setText(f"전체 경과: {total_txt}")
+
+    def _on_status_update(self, phase: str, message: str) -> None:
+        if phase != self._active_phase or message != self._phase_label:
+            self._phase_started_at = time.monotonic()
+        self._active_phase = phase
+        if message:
+            self._phase_label = message
+
+        if phase in ("engine_boot", "engine_ready", "engine_shutdown", "saving") and message:
+            if message != self._last_logged_stage:
+                self._last_logged_stage = message
+                tag = "마무리" if phase in ("engine_shutdown", "saving") else "엔진"
+                self.log_box.appendPlainText(f"[{tag}] {message}")
+        self._on_heartbeat_tick()
+
+    def _on_cancel(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._cancel_event.set()
+            self.btn_cancel.setEnabled(False)
+            self.log_box.appendPlainText("중단 요청됨 — 진행 중인 작업을 안전하게 멈춥니다...")
+
+    def _on_batch_progress(self, idx: int, total: int, src: str) -> None:
+        self.lbl_batch_progress.setText(f"전체 진행: {idx} / {total}권 ({Path(src).name})")
+        pct = int((max(0, idx - 1) / max(1, total)) * 100)
+        self.bar_batch.setValue(pct)
+
+    def _on_page_progress(self, page: int, total_pages: int, status: str, eta_s: object) -> None:
+        self._cur_page = page
+        self._cur_total_pages = total_pages
+        self._cur_eta_s = float(eta_s) if isinstance(eta_s, (int, float)) else None
+        self._phase_started_at = time.monotonic()
+        if page > 0:
+            self._active_phase = "ocr"
+        total_txt = format_elapsed(time.monotonic() - self._run_started_at)
+        if total_pages <= 0:
+            self.lbl_page_progress.setText("페이지 진행: 0 / 0쪽")
+            self.bar_page.setValue(0)
+        else:
+            self.lbl_page_progress.setText(f"페이지 진행: {page} / {total_pages}쪽 ({status})")
+            self.bar_page.setValue(int((page / total_pages) * 100))
+        self.lbl_eta.setText(f"예상 남은 시간: {format_eta(self._cur_eta_s)} · 경과 {total_txt}")
+
+    def _on_item_status(self, src_str: str, status_text: str) -> None:
+        item = self._item_map.get(src_str)
+        if item is not None:
+            p = Path(src_str)
+            kind_tag = "폴더" if p.is_dir() else p.suffix.lstrip(".").upper()
+            item.setText(f"[{kind_tag}] {p.name} — {status_text}")
+
+    def _on_finished_batch(self, summaries: list[JobSummary]) -> None:
+        self._stop_live_telemetry()
+        total_txt = format_elapsed(time.monotonic() - self._run_started_at)
+        was_cancelled = self._cancel_event.is_set() or any(s.cancelled for s in summaries)
+        all_failed = bool(summaries) and all(s.error is not None for s in summaries)
+
+        if was_cancelled:
+            self.lbl_eta.setText(f"예상 남은 시간: 중단됨 (경과 {total_txt})")
+        elif all_failed:
+            self.lbl_eta.setText(f"예상 남은 시간: 오류 발생 (경과 {total_txt})")
+        else:
+            self.bar_batch.setValue(100)
+            self.lbl_page_progress.setText(f"페이지 진행: 전체 완료 ({total_txt} 소요)")
+            self.lbl_eta.setText(f"예상 남은 시간: 완료 (총 {total_txt})")
+
+        for s in reversed(summaries):
+            if s.output_md is not None and s.output_md.exists():
+                self._last_output_dir = s.output_md.parent
+                break
+        if self.chk_auto_shutdown.isChecked():
+            self.lbl_engine_badge.setText("엔진 대기 중 (VRAM 점유 0%)")
+        else:
+            self.lbl_engine_badge.setText("엔진 유지됨 (설정됨)")
+        self.lbl_engine_badge.setObjectName("BadgeIdle")
+        self.lbl_engine_badge.style().polish(self.lbl_engine_badge)
+        self._sync_action_buttons()
+
+    def _on_failed_batch(self, error_msg: str) -> None:
+        self._stop_live_telemetry()
+        self.log_box.appendPlainText(f"치명적 오류: {error_msg}")
+        self.lbl_eta.setText("예상 남은 시간: 오류 발생")
+        self.lbl_engine_badge.setText("오류 종료")
+        self.lbl_engine_badge.setObjectName("BadgeIdle")
+        self.lbl_engine_badge.style().polish(self.lbl_engine_badge)
+        self._sync_action_buttons()
+        QtWidgets.QMessageBox.critical(self, "변환 오류", error_msg)
+
+    def _on_open_result(self) -> None:
+        if self._last_output_dir and self._last_output_dir.exists():
+            os.startfile(str(self._last_output_dir))  # type: ignore[attr-defined]
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.hide()
+        self._stop_live_telemetry()
+        self._gpu_monitor.close()
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            self._cancel_event.set()
+            if not worker.wait(1500):
+                _RETIRING_WORKERS.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: _RETIRING_WORKERS.remove(w) if w in _RETIRING_WORKERS else None
+                )
+
+        if self._engine_shutdown_fn is not None:
+            try:
+                self._engine_shutdown_fn()
+            except Exception:
+                pass
+        else:
+            threading.Thread(target=self._default_shutdown_engine, name="wsl-close-shutdown", daemon=False).start()
+        event.accept()
+
+
+def main() -> int:
+    enforce_non_c_env()
+    create_app_icon(DEFAULT_ICON_PATH)
+    app = QtWidgets.QApplication(sys.argv)
+    app.setWindowIcon(QtGui.QIcon(str(DEFAULT_ICON_PATH)))
+    win = MainWindow()
+    win.show()
+    rc = app.exec()
+    del win
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,192 @@
+from pathlib import Path
+
+from PIL import Image
+
+from pdf_to_md.config import ConversionOptions
+from pdf_to_md.postprocess import (
+    PageRenderResult,
+    assemble_document,
+    blocks_to_page_result,
+    clean_digital_pages,
+    collapse_vlm_repetition,
+    escape_generics_outside_code,
+    merge_pages,
+)
+
+
+def test_escape_generics_handles_nested_arrays_wildcards_and_double_backticks():
+    text = (
+        "Nested Map<String, List<OrderLine>> and array List<String[]> and Class<? extends T>.\n"
+        "Double backtick `` `x` <T> `` and single `Set<Product>` stay raw.\n"
+        "```java\n"
+        "Map<String, List<OrderLine>> m;\n"
+        "```\n"
+        "<!-- page: 3 | book_page: 10 -->\n"
+        "<table><tr><td>OK</td></tr></table>"
+    )
+    out = escape_generics_outside_code(text)
+    assert r"Map\<String, List\<OrderLine\>\>" in out
+    assert r"List\<String[]\>" in out
+    assert r"Class\<? extends T\>" in out
+    assert "`` `x` <T> ``" in out
+    assert "`Set<Product>`" in out
+    assert "Map<String, List<OrderLine>> m;" in out
+    assert "<!-- page: 3 | book_page: 10 -->" in out
+    assert "<table><tr><td>OK</td></tr></table>" in out
+
+
+def test_collapse_vlm_repetition_stops_runaway_loop():
+    repeated_line = "이 문장은 무한 반복 루프 테스트 문장입니다."
+    text = "정상 첫 문단입니다.\n" + "\n".join([repeated_line] * 12) + "\n다음 정상 문단."
+    cleaned = collapse_vlm_repetition(text)
+    assert cleaned.count(repeated_line) <= 2
+    assert "정상 첫 문단입니다." in cleaned
+    assert "다음 정상 문단." in cleaned
+
+
+def test_collapse_vlm_repetition_preserves_nested_closing_braces_in_code():
+    java_code = (
+        "public enum OrderState {\n"
+        "    PAYMENT_WAITING {\n"
+        "        public boolean isShippingChangeable() {\n"
+        "            return true;\n"
+        "        }\n"
+        "    }\n"
+        "}"
+    )
+    cleaned = collapse_vlm_repetition(java_code)
+    assert cleaned == java_code
+    assert "[반복 출력 감지 및 차단됨]" not in cleaned
+
+
+def test_blocks_to_page_result_separates_footer_checks_number_y_and_uses_dot_slash_images(tmp_path: Path):
+    src_img = tmp_path / "page.png"
+    Image.new("RGB", (1500, 2200), (240, 240, 240)).save(src_img)
+    imgs_dir = tmp_path / "images"
+
+    blocks = [
+        {"block_label": "header", "block_content": "CHAPTER 1", "block_bbox": [50, 20, 300, 60]},
+        # Mid-page number (y=1000) must NOT be mistaken for book_page
+        {"block_label": "number", "block_content": "999", "block_bbox": [500, 990, 560, 1020]},
+        {"block_label": "paragraph_title", "block_content": "1.3 도메인 모델", "block_bbox": [100, 100, 500, 160]},
+        {"block_label": "algorithm", "block_content": "List<OrderLine> items;\nint x = 1;", "block_bbox": [100, 200, 800, 350]},
+        {"block_label": "image", "block_content": "", "block_bbox": [100, 400, 140, 440]},
+        {"block_label": "image", "block_content": "", "block_bbox": [100, 500, 600, 800]},
+        {"block_label": "table", "block_content": "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>", "block_bbox": [100, 900, 800, 1100]},
+        {"block_label": "footer", "block_content": "도메인 주도 개발 시작하기", "block_bbox": [100, 2050, 500, 2100]},
+        {"block_label": "number", "block_content": "027", "block_bbox": [1300, 2050, 1360, 2100]},
+    ]
+
+    res = blocks_to_page_result(
+        blocks=blocks,
+        pdf_page=4,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        image_prefix="샘플 (1)",
+        min_image_px=80,
+    )
+    assert res.book_page == "27"
+    assert "CHAPTER 1" not in res.markdown
+    assert "도메인 주도 개발 시작하기" not in res.markdown
+    assert "## 1.3 도메인 모델" in res.markdown
+    assert "```" in res.markdown
+    assert "List<OrderLine> items;" in res.markdown
+    assert "| A | B |" in res.markdown
+    saved = list(imgs_dir.iterdir())
+    assert len(saved) == 1
+    assert " " not in saved[0].name and "(" not in saved[0].name
+    assert f"./images/{saved[0].name}" in res.markdown
+
+
+def test_blocks_renders_code_caption_as_italic_instead_of_fence(tmp_path: Path):
+    src_img = tmp_path / "page.png"
+    Image.new("RGB", (800, 1000), "white").save(src_img)
+    blocks = [
+        {"block_label": "algorithm", "block_content": "코드 헤더의 구성", "block_bbox": [10, 10, 200, 40]},
+        {"block_label": "algorithm", "block_content": '{\n  "alg": "HS256"\n}', "block_bbox": [10, 50, 200, 150]},
+    ]
+    res = blocks_to_page_result(blocks, pdf_page=1, source_image_path=src_img, images_dir=tmp_path / "imgs")
+    assert "*코드 헤더의 구성*" in res.markdown
+    assert res.markdown.count("```") == 2
+
+
+def test_blocks_preserves_merged_cell_html_table(tmp_path: Path):
+    src_img = tmp_path / "page.png"
+    Image.new("RGB", (1500, 2200), "white").save(src_img)
+    blocks = [
+        {
+            "block_label": "table",
+            "block_content": "<table><tr><td colspan='2'>Header</td></tr><tr><td>A</td><td>B</td></tr></table>",
+            "block_bbox": [100, 100, 800, 300],
+        }
+    ]
+    res = blocks_to_page_result(blocks, pdf_page=1, source_image_path=src_img, images_dir=tmp_path / "imgs", image_prefix="p001")
+    assert "<table" in res.markdown
+    assert "colspan" in res.markdown
+
+
+def test_clean_digital_pages_strips_running_headers_and_extracts_book_page():
+    raw = [
+        (10, "Text Origami. :h folding 48\nFirst body line on page 48.\nSecond line."),
+        (11, "Text Origami. :h folding 49\nFirst body line on page 49.\nSecond line."),
+    ]
+    cleaned = clean_digital_pages(raw)
+    assert cleaned[0].book_page == "48"
+    assert "Text Origami" not in cleaned[0].markdown
+    assert "First body line on page 48." in cleaned[0].markdown
+    assert cleaned[1].book_page == "49"
+
+
+def test_merge_pages_cross_page_prose_code_pipe_and_html_tables():
+    # Prose ending with ') ' or '다' (mid-sentence, >45 chars) MUST still join!
+    p1 = PageRenderResult(
+        pdf_page=1,
+        book_page="26",
+        markdown="온라인 쇼핑몰에서 주문을 처리할 때는 도메인 주도 설계(DDD)와 객체지향 방식을 모두 다",
+    )
+    p2_code = PageRenderResult(
+        pdf_page=2,
+        book_page="27",
+        markdown="적극적으로 활용할 수 있다.\n\n```\ndef foo():\n    x = 1\n```",
+    )
+    p3_code = PageRenderResult(
+        pdf_page=3,
+        book_page="28",
+        markdown="```\n    return x + 1\n```\n\n| Col1 | Col2 |\n| --- | --- |\n| a | b |",
+    )
+    # Headerless continuation pipe table (first row 'c | d' differs from 'Col1 | Col2')
+    p4_table = PageRenderResult(
+        pdf_page=4,
+        book_page="29",
+        markdown="| c | d |\n| --- | --- |\n| e | f |",
+    )
+    p5_html = PageRenderResult(
+        pdf_page=5,
+        sub_page="L",
+        markdown="<table><tr><td colspan='2'>H</td></tr><tr><td>1</td><td>2</td></tr></table>",
+    )
+    p6_html = PageRenderResult(
+        pdf_page=5,
+        sub_page="R",
+        markdown="<table><tr><td colspan='2'>H</td></tr><tr><td>3</td><td>4</td></tr></table>",
+    )
+
+    merged = merge_pages([p1, p2_code, p3_code, p4_table, p5_html, p6_html], include_page_dividers=True)
+    assert "모두 다\n<!-- page: 2 | book_page: 27 -->\n적극적으로 활용할 수 있다." in merged
+    assert "def foo():\n    x = 1\n    return x + 1" in merged
+    # Pipe table has only ONE separator row, not two!
+    assert "| a | b |\n| c | d |\n| e | f |" in merged
+    assert merged.count("| --- | --- |") == 1
+    # HTML tables merged into a single <table> and sub_page label rendered
+    assert merged.count("<table") == 1
+    assert "<!-- page: 5 (R) -->" in merged
+    assert "---" in merged
+
+    full_doc = assemble_document(
+        [p1, p2_code],
+        title='도메인 "모델" \\ 가이드',
+        source_name='도메인 "원본".pdf',
+        options=ConversionOptions(include_frontmatter=True, include_page_dividers=True),
+    )
+    assert full_doc.startswith("---\n")
+    assert r'title: "도메인 \"모델\" \\ 가이드"' in full_doc
