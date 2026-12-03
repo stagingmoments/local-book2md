@@ -92,6 +92,42 @@ class GpuMonitor:
             return self._read_via_nvidia_smi()
         return None
 
+    def read_device_name(self) -> str | None:
+        """Return primary NVIDIA GPU model name, or None if unavailable."""
+        if self._ensure_nvml():
+            assert self._nvml is not None
+            try:
+                buf = ctypes.create_string_buffer(128)
+                rc = self._nvml.nvmlDeviceGetName(self._device, buf, ctypes.c_uint(len(buf)))
+                if rc == 0:
+                    name = buf.value.decode("utf-8", errors="replace").strip()
+                    if name:
+                        return name
+            except Exception:
+                pass
+        if self._allow_cli_fallback:
+            return self._read_name_via_nvidia_smi()
+        return None
+
+    @staticmethod
+    def _read_name_via_nvidia_smi() -> str | None:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creation_flags,
+                timeout=1.5,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return None
+            return proc.stdout.strip().splitlines()[0].strip() or None
+        except Exception:
+            return None
+
     @staticmethod
     def _read_via_nvidia_smi() -> GpuStats | None:
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

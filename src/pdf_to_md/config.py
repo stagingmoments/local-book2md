@@ -289,6 +289,9 @@ class ConversionOptions:
     page_range: tuple[int, int] | None = None
     min_image_px: int = 80
     vl_rec_max_concurrency: int = 6
+    vllm_gpu_memory_utilization: float | None = None
+    vllm_max_num_batched_tokens: int | None = None
+    auto_tune_vram: bool = True
     page_timeout_s: float = 180.0
     ocr_backend: OcrBackendKind = field(default_factory=lambda: load_app_settings().ocr_backend)
     vllm_url: str = field(default_factory=lambda: load_app_settings().vllm_url)

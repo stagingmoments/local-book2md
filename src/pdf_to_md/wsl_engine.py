@@ -5,11 +5,56 @@ import shlex
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import IO, Callable
 
 from pdf_to_md.config import APP_ROOT, ConversionOptions, resolve_resource_path, win_to_wsl_path
+from pdf_to_md.doctor import detect_local_vram_profile, select_vram_profile
+
+
+def resolve_vllm_runtime_params(
+    options: ConversionOptions,
+    vram_total_gb: float | None = None,
+) -> tuple[float, int, str, int]:
+    """Compute (gpu_memory_utilization, max_num_batched_tokens, host, port) with VRAM auto-tuning."""
+    parsed = urllib.parse.urlparse(options.vllm_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = int(parsed.port or (443 if parsed.scheme == "https" else 8000))
+
+    if options.vllm_gpu_memory_utilization is not None and options.vllm_max_num_batched_tokens is not None:
+        return (
+            float(options.vllm_gpu_memory_utilization),
+            int(options.vllm_max_num_batched_tokens),
+            host,
+            port,
+        )
+
+    if options.auto_tune_vram:
+        profile = (
+            select_vram_profile(vram_total_gb)
+            if vram_total_gb is not None
+            else detect_local_vram_profile(allow_cli_fallback=False)
+        )
+        util = (
+            float(options.vllm_gpu_memory_utilization)
+            if options.vllm_gpu_memory_utilization is not None
+            else profile.gpu_memory_utilization
+        )
+        tokens = (
+            int(options.vllm_max_num_batched_tokens)
+            if options.vllm_max_num_batched_tokens is not None
+            else profile.max_num_batched_tokens
+        )
+        return util, tokens, host, port
+
+    return (
+        float(options.vllm_gpu_memory_utilization if options.vllm_gpu_memory_utilization is not None else 0.40),
+        int(options.vllm_max_num_batched_tokens if options.vllm_max_num_batched_tokens is not None else 8192),
+        host,
+        port,
+    )
 
 
 def summarize_vllm_log_stage(log_path: Path) -> str:
@@ -89,8 +134,10 @@ class WslEngineManager:
 
         repo_script = resolve_resource_path("scripts/wsl/run_vllm_fg.sh", app_root=APP_ROOT)
         stop_script = resolve_resource_path("scripts/wsl/stop_vllm.sh", app_root=APP_ROOT)
+        gpu_util, max_tokens, host, port = resolve_vllm_runtime_params(self.options)
         models_q = shlex.quote(win_to_wsl_path(self.options.models_dir))
         model_id_q = shlex.quote(self.options.vllm_model)
+        host_q = shlex.quote(host)
         if repo_script.exists():
             script_q = shlex.quote(win_to_wsl_path(repo_script))
             stop_sync = ""
@@ -101,7 +148,9 @@ class WslEngineManager:
                 f"mkdir -p /root/book_ocr_workspace && {stop_sync}"
                 f"tr -d '\\r' < {script_q} > /root/book_ocr_workspace/run_vllm_fg.sh && "
                 "chmod +x /root/book_ocr_workspace/run_vllm_fg.sh && "
-                f"export MODELS_ROOT={models_q} VLLM_MODEL={model_id_q} && "
+                f"export MODELS_ROOT={models_q} VLLM_MODEL={model_id_q} "
+                f"VLLM_HOST={host_q} VLLM_PORT={port} "
+                f"VLLM_GPU_MEM_UTIL={gpu_util:.2f} VLLM_MAX_BATCHED_TOKENS={max_tokens} && "
                 "exec /root/book_ocr_workspace/run_vllm_fg.sh"
             )
             cmd = ["wsl", "-d", self.options.wsl_distro, "--", "bash", "-c", run_cmd]
@@ -114,6 +163,10 @@ class WslEngineManager:
                 "/usr/bin/env",
                 f"MODELS_ROOT={win_to_wsl_path(self.options.models_dir)}",
                 f"VLLM_MODEL={self.options.vllm_model}",
+                f"VLLM_HOST={host}",
+                f"VLLM_PORT={port}",
+                f"VLLM_GPU_MEM_UTIL={gpu_util:.2f}",
+                f"VLLM_MAX_BATCHED_TOKENS={max_tokens}",
                 "bash",
                 "/root/book_ocr_workspace/run_vllm_fg.sh",
             ]

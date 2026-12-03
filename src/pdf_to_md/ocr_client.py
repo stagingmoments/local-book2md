@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from pdf_to_md.config import ConversionOptions, resolve_resource_path, win_to_wsl_path
+from pdf_to_md.doctor import detect_local_vram_profile
 
 
 class WslPaddleOcrClient:
@@ -20,6 +21,7 @@ class WslPaddleOcrClient:
         self._proc: subprocess.Popen[str] | None = None
         self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=80)
+        self._tuned_max_concurrency: int | None = None
 
     def _start_reader_threads(self, proc: subprocess.Popen[str]) -> None:
         self._stdout_queue = queue.Queue()
@@ -97,13 +99,22 @@ class WslPaddleOcrClient:
         self._ensure_started()
         assert self._proc is not None and self._proc.stdin is not None
 
+        effective_concurrency = options.vl_rec_max_concurrency
+        if options.auto_tune_vram:
+            if self._tuned_max_concurrency is None:
+                profile = detect_local_vram_profile(allow_cli_fallback=False)
+                self._tuned_max_concurrency = (
+                    profile.vl_rec_max_concurrency if profile.supported_local else options.vl_rec_max_concurrency
+                )
+            effective_concurrency = min(options.vl_rec_max_concurrency, self._tuned_max_concurrency)
+
         req = {
             "image_path": win_to_wsl_path(image_path),
             "page_number": page_number,
             "use_doc_unwarping": options.use_doc_unwarping,
             "vllm_url": options.vllm_url,
             "vllm_model": options.vllm_model,
-            "vl_rec_max_concurrency": options.vl_rec_max_concurrency,
+            "vl_rec_max_concurrency": effective_concurrency,
         }
         try:
             self._proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from pdf_to_md.config import ConversionOptions, clamp_max_side, enforce_non_c_env
+from pdf_to_md.doctor import SystemDoctor
 from pdf_to_md.pipeline import ConversionJobRunner
 
 
@@ -21,7 +23,9 @@ def parse_page_range(spec: str | None) -> tuple[int, int] | None:
 def main(argv: list[str] | None = None) -> int:
     enforce_non_c_env()
     parser = argparse.ArgumentParser(description="Convert PDFs, image folders, and DOCX files to Markdown.")
-    parser.add_argument("inputs", nargs="+", type=Path, help="Input files (.pdf, .docx) or image folders")
+    parser.add_argument("inputs", nargs="*", type=Path, help="Input files (.pdf, .docx) or image folders")
+    parser.add_argument("--doctor", action="store_true", help="Inspect OS, GPU/VRAM, WSL2, and engine readiness")
+    parser.add_argument("--json", action="store_true", help="Output --doctor diagnostics as JSON")
     parser.add_argument("--max-side", type=int, default=2200, help="Long-side resize pixels (1400-2800)")
     parser.add_argument("--unwarp", action="store_true", help="Enable UVDoc page unwarping")
     parser.add_argument("--no-split-spreads", action="store_true", help="Disable auto half-splitting for landscape slides/tables")
@@ -33,6 +37,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None, help="Collect outputs into a single folder")
     parser.add_argument("--keep-engine", action="store_true", help="Keep WSL/vLLM running after completion")
     args = parser.parse_args(argv)
+
+    if args.doctor:
+        report = SystemDoctor().diagnose(probe_wsl_internals=True)
+        if args.json:
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(report.format_human())
+        return 0
+
+    if not args.inputs:
+        parser.error("the following arguments are required: inputs (or use --doctor)")
 
     opts = ConversionOptions(
         use_doc_unwarping=args.unwarp,
