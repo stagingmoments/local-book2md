@@ -173,8 +173,9 @@ def test_create_app_icon_writes_valid_ico(tmp_path: Path):
 
 def test_desktop_shortcut_uses_windows_gui_subsystem_pythonw():
     import struct
+    from pdf_to_md.config import APP_ROOT
 
-    pyw = Path(r"D:\AI_Tools\pdf_to_markdown_app\.uv_python\cpython-3.11-windows-x86_64-none\pythonw.exe")
+    pyw = APP_ROOT / ".uv_python" / "cpython-3.11-windows-x86_64-none" / "pythonw.exe"
     if not pyw.exists():
         pytest.skip("Managed pythonw.exe not present in this environment")
     raw = pyw.read_bytes()

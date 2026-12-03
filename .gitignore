@@ -2,6 +2,8 @@
 .uv_cache/
 .uv_python/
 wsl_ocr/
+models/
+/settings.json
 cache/
 temp/
 output_md/

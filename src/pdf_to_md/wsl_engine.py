@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 from typing import IO, Callable
 
-from pdf_to_md.config import APP_ROOT, ConversionOptions, win_to_wsl_path
+from pdf_to_md.config import APP_ROOT, ConversionOptions, resolve_resource_path, win_to_wsl_path
 
 
 def summarize_vllm_log_stage(log_path: Path) -> str:
@@ -87,8 +87,10 @@ class WslEngineManager:
         log_path = Path(self.options.temp_dir) / "vllm_daemon.log"
         self._log_handle = log_path.open("w", encoding="utf-8", errors="replace", buffering=1)
 
-        repo_script = APP_ROOT / "scripts" / "wsl" / "run_vllm_fg.sh"
-        stop_script = APP_ROOT / "scripts" / "wsl" / "stop_vllm.sh"
+        repo_script = resolve_resource_path("scripts/wsl/run_vllm_fg.sh", app_root=APP_ROOT)
+        stop_script = resolve_resource_path("scripts/wsl/stop_vllm.sh", app_root=APP_ROOT)
+        models_q = shlex.quote(win_to_wsl_path(self.options.models_dir))
+        model_id_q = shlex.quote(self.options.vllm_model)
         if repo_script.exists():
             script_q = shlex.quote(win_to_wsl_path(repo_script))
             stop_sync = ""
@@ -99,6 +101,7 @@ class WslEngineManager:
                 f"mkdir -p /root/book_ocr_workspace && {stop_sync}"
                 f"tr -d '\\r' < {script_q} > /root/book_ocr_workspace/run_vllm_fg.sh && "
                 "chmod +x /root/book_ocr_workspace/run_vllm_fg.sh && "
+                f"export MODELS_ROOT={models_q} VLLM_MODEL={model_id_q} && "
                 "exec /root/book_ocr_workspace/run_vllm_fg.sh"
             )
             cmd = ["wsl", "-d", self.options.wsl_distro, "--", "bash", "-c", run_cmd]
@@ -108,6 +111,9 @@ class WslEngineManager:
                 "-d",
                 self.options.wsl_distro,
                 "--",
+                "/usr/bin/env",
+                f"MODELS_ROOT={win_to_wsl_path(self.options.models_dir)}",
+                f"VLLM_MODEL={self.options.vllm_model}",
                 "bash",
                 "/root/book_ocr_workspace/run_vllm_fg.sh",
             ]

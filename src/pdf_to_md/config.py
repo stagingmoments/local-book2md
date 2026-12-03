@@ -4,43 +4,228 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
-
-APP_ROOT = Path(r"D:\AI_Tools\pdf_to_markdown_app")
-SHARED_MODELS_ROOT = Path(r"D:\AI_Tools\shared_models")
-DEFAULT_CACHE_DIR = APP_ROOT / "cache"
-DEFAULT_TEMP_DIR = APP_ROOT / "temp"
-DEFAULT_SAFE_OUTPUT_ROOT = APP_ROOT / "output_md"
+from typing import Any, Literal
 
 MIN_MAX_SIDE = 1400
 MAX_MAX_SIDE = 2800
 DEFAULT_MAX_SIDE = 2200
+SETTINGS_FILENAME = "settings.json"
 
 OutputDirMode = Literal["beside_source", "single_folder"]
+OcrBackendKind = Literal["local_wsl", "vision_api"]
+
+
+def detect_app_paths(
+    frozen: bool | None = None,
+    executable: Path | str | None = None,
+    module_file: Path | str | None = None,
+) -> tuple[Path, Path]:
+    """Return (app_root, resource_root) supporting both source execution and PyInstaller frozen builds."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        exe_path = Path(executable or sys.executable).resolve()
+        app_root = exe_path.parent
+        meipass = getattr(sys, "_MEIPASS", None) if frozen is None else None
+        resource_root = Path(meipass).resolve() if meipass else app_root
+        return app_root, resource_root
+
+    mod_path = Path(module_file or __file__).resolve()
+    app_root = mod_path.parents[2]
+    return app_root, app_root
+
+
+APP_ROOT, RESOURCE_ROOT = detect_app_paths()
+
+
+def resolve_resource_path(
+    rel_path: Path | str,
+    app_root: Path | None = None,
+    resource_root: Path | None = None,
+) -> Path:
+    """Resolve bundled asset/script path checking app_root first, then PyInstaller resource_root."""
+    rel = Path(rel_path)
+    base_app = Path(app_root) if app_root is not None else APP_ROOT
+    cand_app = base_app / rel
+    if cand_app.exists():
+        return cand_app
+    base_res = Path(resource_root) if resource_root is not None else RESOURCE_ROOT
+    cand_res = base_res / rel
+    if cand_res.exists():
+        return cand_res
+    return cand_app
+
+
+def is_c_drive_path(path: Path | str) -> bool:
+    """Return True if path resolves onto the C: drive."""
+    raw = str(path).removeprefix("\\\\?\\")
+    p = Path(raw)
+    try:
+        p = p.resolve()
+    except Exception:
+        pass
+    return p.drive.rstrip(":").upper() == "C"
+
+
+def resolve_default_models_dir(app_root: Path | None = None) -> Path:
+    """Reuse ../shared_models when already present (preserving existing setup), else default to <app_root>/models."""
+    base = Path(app_root) if app_root is not None else APP_ROOT
+    sibling_shared = base.parent / "shared_models"
+    if sibling_shared.exists() and sibling_shared.is_dir():
+        return sibling_shared
+    return base / "models"
+
+
+def _resolve_optional_dir(raw: str | Path | None, base_root: Path) -> Path | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    p = Path(s)
+    return p if p.is_absolute() else (base_root / p)
+
+
+@dataclass
+class AppSettings:
+    """User-configurable paths and backend preferences stored in <APP_ROOT>/settings.json."""
+
+    data_dir: Path | None = None
+    models_dir: Path | None = None
+    ocr_backend: OcrBackendKind = "local_wsl"
+    wsl_distro: str = "pdf-ocr-vllm"
+    vllm_url: str = "http://127.0.0.1:8000/v1"
+    vllm_model: str = "PaddlePaddle/PaddleOCR-VL-1.6"
+    vision_api_base_url: str = "http://127.0.0.1:11434/v1"
+    vision_api_model: str = "qwen2.5vl:7b"
+    vision_api_key_dpapi: str = ""
+    redirect_c_drive_output: bool | None = None
+
+    def effective_data_dir(self, app_root: Path | None = None) -> Path:
+        root = Path(app_root) if app_root is not None else APP_ROOT
+        resolved = _resolve_optional_dir(self.data_dir, root)
+        return resolved if resolved is not None else root
+
+    def effective_models_dir(self, app_root: Path | None = None) -> Path:
+        root = Path(app_root) if app_root is not None else APP_ROOT
+        resolved = _resolve_optional_dir(self.models_dir, root)
+        if resolved is not None:
+            return resolved
+        return resolve_default_models_dir(self.effective_data_dir(root))
+
+    def effective_cache_dir(self, app_root: Path | None = None) -> Path:
+        return self.effective_data_dir(app_root) / "cache"
+
+    def effective_temp_dir(self, app_root: Path | None = None) -> Path:
+        return self.effective_data_dir(app_root) / "temp"
+
+    def effective_safe_output_root(self, app_root: Path | None = None) -> Path:
+        return self.effective_data_dir(app_root) / "output_md"
+
+    def effective_redirect_c_drive(self, app_root: Path | None = None) -> bool:
+        """Redirect C: input outputs only when data_dir lives on a non-C drive (unless explicitly overridden)."""
+        if self.redirect_c_drive_output is not None:
+            return bool(self.redirect_c_drive_output)
+        return not is_c_drive_path(self.effective_data_dir(app_root))
+
+
+def load_app_settings(
+    settings_path: Path | None = None,
+    app_root: Path | None = None,
+) -> AppSettings:
+    """Load AppSettings from settings.json, falling back to portable defaults if absent or malformed."""
+    root = Path(app_root) if app_root is not None else APP_ROOT
+    target = Path(settings_path) if settings_path is not None else (root / SETTINGS_FILENAME)
+    if not target.exists():
+        return AppSettings()
+    try:
+        raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return AppSettings()
+    except Exception:
+        return AppSettings()
+
+    backend_val = raw.get("ocr_backend", "local_wsl")
+    ocr_backend: OcrBackendKind = "vision_api" if backend_val == "vision_api" else "local_wsl"
+    redir_raw = raw.get("redirect_c_drive_output", None)
+    redir_val = bool(redir_raw) if isinstance(redir_raw, bool) else None
+
+    return AppSettings(
+        data_dir=_resolve_optional_dir(raw.get("data_dir"), root),
+        models_dir=_resolve_optional_dir(raw.get("models_dir"), root),
+        ocr_backend=ocr_backend,
+        wsl_distro=str(raw.get("wsl_distro") or "pdf-ocr-vllm"),
+        vllm_url=str(raw.get("vllm_url") or "http://127.0.0.1:8000/v1"),
+        vllm_model=str(raw.get("vllm_model") or "PaddlePaddle/PaddleOCR-VL-1.6"),
+        vision_api_base_url=str(raw.get("vision_api_base_url") or "http://127.0.0.1:11434/v1"),
+        vision_api_model=str(raw.get("vision_api_model") or "qwen2.5vl:7b"),
+        vision_api_key_dpapi=str(raw.get("vision_api_key_dpapi") or ""),
+        redirect_c_drive_output=redir_val,
+    )
+
+
+def save_app_settings(
+    settings: AppSettings,
+    settings_path: Path | None = None,
+    app_root: Path | None = None,
+) -> Path:
+    """Atomically write AppSettings to settings.json."""
+    root = Path(app_root) if app_root is not None else APP_ROOT
+    target = Path(settings_path) if settings_path is not None else (root / SETTINGS_FILENAME)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "data_dir": str(settings.data_dir) if settings.data_dir is not None else None,
+        "models_dir": str(settings.models_dir) if settings.models_dir is not None else None,
+        "ocr_backend": settings.ocr_backend,
+        "wsl_distro": settings.wsl_distro,
+        "vllm_url": settings.vllm_url,
+        "vllm_model": settings.vllm_model,
+        "vision_api_base_url": settings.vision_api_base_url,
+        "vision_api_model": settings.vision_api_model,
+        "vision_api_key_dpapi": settings.vision_api_key_dpapi,
+        "redirect_c_drive_output": settings.redirect_c_drive_output,
+    }
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+_BOOT_SETTINGS = load_app_settings()
+SHARED_MODELS_ROOT = _BOOT_SETTINGS.effective_models_dir(APP_ROOT)
+DEFAULT_CACHE_DIR = _BOOT_SETTINGS.effective_cache_dir(APP_ROOT)
+DEFAULT_TEMP_DIR = _BOOT_SETTINGS.effective_temp_dir(APP_ROOT)
+DEFAULT_SAFE_OUTPUT_ROOT = _BOOT_SETTINGS.effective_safe_output_root(APP_ROOT)
 
 
 def enforce_non_c_env(
-    cache_dir: Path = DEFAULT_CACHE_DIR,
-    temp_dir: Path = DEFAULT_TEMP_DIR,
+    cache_dir: Path | None = None,
+    temp_dir: Path | None = None,
+    models_dir: Path | None = None,
 ) -> None:
-    """Force process TEMP/TMP and ML/uv cache environment variables onto D: drive."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "uv_win").mkdir(parents=True, exist_ok=True)
-    (cache_dir / "uv_python").mkdir(parents=True, exist_ok=True)
+    """Isolate process TEMP/TMP and ML/uv cache environment variables into configured app directories."""
+    settings = load_app_settings()
+    eff_cache = Path(cache_dir) if cache_dir is not None else settings.effective_cache_dir(APP_ROOT)
+    eff_temp = Path(temp_dir) if temp_dir is not None else settings.effective_temp_dir(APP_ROOT)
+    eff_models = Path(models_dir) if models_dir is not None else settings.effective_models_dir(APP_ROOT)
 
-    os.environ["TEMP"] = str(temp_dir)
-    os.environ["TMP"] = str(temp_dir)
-    os.environ["TMPDIR"] = str(temp_dir)
-    os.environ["UV_CACHE_DIR"] = str(cache_dir / "uv_win")
-    os.environ["UV_PYTHON_INSTALL_DIR"] = str(cache_dir / "uv_python")
-    os.environ["HF_HOME"] = str(SHARED_MODELS_ROOT / "hf")
-    os.environ["PADDLE_PDX_CACHE_HOME"] = str(SHARED_MODELS_ROOT / "paddlex")
-    os.environ["TORCH_HOME"] = str(SHARED_MODELS_ROOT / "torch")
-    tempfile.tempdir = str(temp_dir)
+    eff_cache.mkdir(parents=True, exist_ok=True)
+    eff_temp.mkdir(parents=True, exist_ok=True)
+    (eff_cache / "uv_win").mkdir(parents=True, exist_ok=True)
+    (eff_cache / "uv_python").mkdir(parents=True, exist_ok=True)
+
+    os.environ["TEMP"] = str(eff_temp)
+    os.environ["TMP"] = str(eff_temp)
+    os.environ["TMPDIR"] = str(eff_temp)
+    os.environ["UV_CACHE_DIR"] = str(eff_cache / "uv_win")
+    os.environ["UV_PYTHON_INSTALL_DIR"] = str(eff_cache / "uv_python")
+    os.environ["HF_HOME"] = str(eff_models / "hf")
+    os.environ["PADDLE_PDX_CACHE_HOME"] = str(eff_models / "paddlex")
+    os.environ["TORCH_HOME"] = str(eff_models / "torch")
+    tempfile.tempdir = str(eff_temp)
 
 
 def clamp_max_side(value: int) -> int:
@@ -66,17 +251,6 @@ def safe_asset_prefix(name: str) -> str:
     safe = re.sub(r"[\s()\[\]{}%#?&'\"`+,;=!@$^~]+", "_", base)
     safe = re.sub(r"_+", "_", safe).strip("_.")
     return safe or "doc"
-
-
-def is_c_drive_path(path: Path | str) -> bool:
-    """Return True if path resolves onto the C: drive."""
-    raw = str(path).removeprefix("\\\\?\\")
-    p = Path(raw)
-    try:
-        p = p.resolve()
-    except Exception:
-        pass
-    return p.drive.rstrip(":").upper() == "C"
 
 
 def win_to_wsl_path(path: Path | str) -> str:
@@ -109,16 +283,23 @@ class ConversionOptions:
     include_frontmatter: bool = True
     output_dir_mode: OutputDirMode = "beside_source"
     output_dir: Path | None = None
-    redirect_c_drive_output: bool = True
+    redirect_c_drive_output: bool = field(
+        default_factory=lambda: load_app_settings().effective_redirect_c_drive(APP_ROOT)
+    )
     page_range: tuple[int, int] | None = None
     min_image_px: int = 80
     vl_rec_max_concurrency: int = 6
     page_timeout_s: float = 180.0
-    vllm_url: str = "http://127.0.0.1:8000/v1"
-    vllm_model: str = "PaddlePaddle/PaddleOCR-VL-1.6"
-    wsl_distro: str = "pdf-ocr-vllm"
-    cache_dir: Path = field(default_factory=lambda: DEFAULT_CACHE_DIR)
-    temp_dir: Path = field(default_factory=lambda: DEFAULT_TEMP_DIR)
+    ocr_backend: OcrBackendKind = field(default_factory=lambda: load_app_settings().ocr_backend)
+    vllm_url: str = field(default_factory=lambda: load_app_settings().vllm_url)
+    vllm_model: str = field(default_factory=lambda: load_app_settings().vllm_model)
+    wsl_distro: str = field(default_factory=lambda: load_app_settings().wsl_distro)
+    models_dir: Path = field(default_factory=lambda: load_app_settings().effective_models_dir(APP_ROOT))
+    cache_dir: Path = field(default_factory=lambda: load_app_settings().effective_cache_dir(APP_ROOT))
+    temp_dir: Path = field(default_factory=lambda: load_app_settings().effective_temp_dir(APP_ROOT))
+    safe_output_root: Path = field(
+        default_factory=lambda: load_app_settings().effective_safe_output_root(APP_ROOT)
+    )
     auto_shutdown_engine: bool = True
 
 
@@ -162,7 +343,7 @@ def resolve_output_paths(
             raise ValueError("output_dir must be set when output_dir_mode='single_folder'")
         out_dir = Path(options.output_dir)
         if options.redirect_c_drive_output and is_c_drive_path(out_dir):
-            out_dir = DEFAULT_SAFE_OUTPUT_ROOT
+            out_dir = Path(options.safe_output_root)
 
         src_resolved = str(source_path.resolve())
         sources_map = _load_sources_index(out_dir)
@@ -187,7 +368,7 @@ def resolve_output_paths(
     else:
         out_dir = source_path.parent / f"{stem}_md"
         if options.redirect_c_drive_output and is_c_drive_path(out_dir):
-            out_dir = DEFAULT_SAFE_OUTPUT_ROOT / f"{stem}_md"
+            out_dir = Path(options.safe_output_root) / f"{stem}_md"
         md_path = out_dir / f"{stem}.md"
         images_dir = out_dir / "images"
         image_prefix = ""

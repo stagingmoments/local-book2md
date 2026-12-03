@@ -3,7 +3,10 @@ import site
 import sys
 from pathlib import Path
 
-APP_ROOT = Path(r"D:\AI_Tools\pdf_to_markdown_app")
+if getattr(sys, "frozen", False):
+    APP_ROOT = Path(sys.executable).resolve().parent
+else:
+    APP_ROOT = Path(__file__).resolve().parent
 VENV_DIR = APP_ROOT / ".venv"
 VENV_SITE = VENV_DIR / "Lib" / "site-packages"
 VENV_SCRIPTS = VENV_DIR / "Scripts"

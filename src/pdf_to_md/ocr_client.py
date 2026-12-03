@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from pdf_to_md.config import ConversionOptions, win_to_wsl_path
+from pdf_to_md.config import ConversionOptions, resolve_resource_path, win_to_wsl_path
 
 
 class WslPaddleOcrClient:
@@ -54,7 +54,10 @@ class WslPaddleOcrClient:
             return
         self.close()
         worker_win = Path(__file__).resolve().parent / "wsl_worker.py"
+        if not worker_win.exists():
+            worker_win = resolve_resource_path("scripts/wsl/wsl_worker.py")
         worker_wsl = win_to_wsl_path(worker_win)
+        models_wsl = win_to_wsl_path(self.options.models_dir)
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         cmd = [
             "wsl",
@@ -62,9 +65,9 @@ class WslPaddleOcrClient:
             self.options.wsl_distro,
             "--",
             "/usr/bin/env",
-            "HF_HOME=/mnt/d/AI_Tools/shared_models/hf",
-            "PADDLE_PDX_CACHE_HOME=/mnt/d/AI_Tools/shared_models/paddlex",
-            "TORCH_HOME=/mnt/d/AI_Tools/shared_models/torch",
+            f"HF_HOME={models_wsl}/hf",
+            f"PADDLE_PDX_CACHE_HOME={models_wsl}/paddlex",
+            f"TORCH_HOME={models_wsl}/torch",
             "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True",
             "OMP_NUM_THREADS=1",
             "OMP_THREAD_LIMIT=1",

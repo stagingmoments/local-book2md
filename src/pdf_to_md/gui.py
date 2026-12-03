@@ -27,6 +27,7 @@ from pdf_to_md.config import (
     ConversionOptions,
     clamp_max_side,
     enforce_non_c_env,
+    resolve_resource_path,
 )
 from pdf_to_md.gpu_monitor import GpuMonitor, GpuStats
 from pdf_to_md.pipeline import ConversionJobRunner, JobSummary
@@ -34,7 +35,7 @@ from pdf_to_md.preprocess import collect_image_folder
 from pdf_to_md.wsl_engine import WslEngineManager
 
 SUPPORTED_FILE_EXTS = {".pdf", ".docx"}
-DEFAULT_ICON_PATH = APP_ROOT / "assets" / "app_icon.ico"
+DEFAULT_ICON_PATH = resolve_resource_path("assets/app_icon.ico")
 SINGLE_INSTANCE_SERVER_NAME = "pdf_to_markdown_app_instance_v1"
 
 # Keep references to retiring worker threads on abrupt window close so Qt never aborts on running QThread.
@@ -750,7 +751,7 @@ class MainWindow(QtWidgets.QMainWindow):
         root.addLayout(action_row)
 
     def _apply_styles(self) -> None:
-        check_svg = (APP_ROOT / "assets" / "check_white.svg").as_posix()
+        check_svg = resolve_resource_path("assets/check_white.svg").as_posix()
         self.setStyleSheet(
             f"""
             QMainWindow, QWidget {{
