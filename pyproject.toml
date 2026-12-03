@@ -15,6 +15,9 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
 ]
+packaging = [
+    "pyinstaller>=6.10.0",
+]
 
 [tool.uv]
 package = true

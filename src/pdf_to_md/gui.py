@@ -38,6 +38,7 @@ from pdf_to_md.gpu_monitor import GpuMonitor, GpuStats
 from pdf_to_md.pipeline import ConversionJobRunner, JobSummary
 from pdf_to_md.preprocess import collect_image_folder
 from pdf_to_md.secret_store import protect_secret, unprotect_secret
+from pdf_to_md.self_test import run_self_test
 from pdf_to_md.vision_api_backend import VISION_API_PRESETS, check_vision_api_connection
 from pdf_to_md.wsl_engine import WslEngineManager
 
@@ -447,6 +448,8 @@ class EngineSettingsDialog(QtWidgets.QDialog):
         diag_btn_row = QtWidgets.QHBoxLayout()
         self.btn_recheck = QtWidgets.QPushButton("정밀 환경 진단")
         self.btn_recheck.clicked.connect(lambda: self.refresh_diagnostics(probe_wsl_internals=True))
+        self.btn_shortcut = QtWidgets.QPushButton("바탕화면 바로가기 만들기")
+        self.btn_shortcut.clicked.connect(self._on_create_shortcut)
         self.btn_install_engine = QtWidgets.QPushButton("원클릭 AI 엔진 자동 설치")
         self.btn_install_engine.setObjectName("PrimaryButton")
         self.btn_install_engine.clicked.connect(self._on_start_install)
@@ -454,6 +457,7 @@ class EngineSettingsDialog(QtWidgets.QDialog):
         self.btn_cancel_install.setVisible(False)
         self.btn_cancel_install.clicked.connect(self._on_cancel_install)
         diag_btn_row.addWidget(self.btn_recheck)
+        diag_btn_row.addWidget(self.btn_shortcut)
         diag_btn_row.addStretch(1)
         diag_btn_row.addWidget(self.btn_cancel_install)
         diag_btn_row.addWidget(self.btn_install_engine)
@@ -563,6 +567,32 @@ class EngineSettingsDialog(QtWidgets.QDialog):
             cb.setText(WSL_ENABLE_COMMAND)
         self.install_log.setVisible(True)
         self.install_log.appendPlainText(f"[복사됨] 관리자 PowerShell에 붙여넣으세요: {WSL_ENABLE_COMMAND}")
+
+    def _on_create_shortcut(self) -> None:
+        import subprocess
+
+        script = resolve_resource_path("scripts/create_shortcut.ps1")
+        self.install_log.setVisible(True)
+        if not script.exists():
+            self.install_log.appendPlainText(f"바로가기 스크립트를 찾지 못했습니다: {script}")
+            return
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creation_flags,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                self.install_log.appendPlainText("[완료] 바탕화면에 'PDF to Markdown 변환기' 바로가기를 만들었습니다.")
+            else:
+                self.install_log.appendPlainText(f"[오류] 바로가기 생성 실패: {proc.stderr.strip() or proc.stdout.strip()}")
+        except Exception as exc:
+            self.install_log.appendPlainText(f"[오류] 바로가기 생성 실패: {exc}")
 
     def _on_start_install(self) -> None:
         if self._install_worker is not None and self._install_worker.isRunning():
@@ -1647,12 +1677,28 @@ class MainWindow(QtWidgets.QMainWindow):
             app.quit()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     enforce_non_c_env()
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    if "--self-test" in args:
+        report_path: Path | None = None
+        if "--self-test-out" in args:
+            idx = args.index("--self-test-out")
+            if idx + 1 < len(args):
+                report_path = Path(args[idx + 1])
+        res = run_self_test(report_out=report_path)
+        return 0 if res["ok"] else 1
+
+    if "--doctor" in args or "--setup-engine" in args:
+        from pdf_to_md.cli import main as cli_main
+
+        return cli_main(args)
+
     create_app_icon(DEFAULT_ICON_PATH)
     clear_jobs_cache(DEFAULT_CACHE_DIR, older_than_days=30)
     app = QtWidgets.QApplication(sys.argv)
-    cli_paths = [a for a in sys.argv[1:] if a and not a.startswith("-")]
+    cli_paths = [a for a in args if a and not a.startswith("-")]
     if notify_existing_instance(paths=cli_paths):
         return 0
 

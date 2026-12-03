@@ -32,4 +32,29 @@ enforce_non_c_env()
 from pdf_to_md.gui import main  # noqa: E402
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        import json
+        import traceback
+
+        tb = traceback.format_exc()
+        err_log = APP_ROOT / "temp" / "startup_error.log"
+        try:
+            err_log.parent.mkdir(parents=True, exist_ok=True)
+            err_log.write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+        if "--self-test-out" in sys.argv:
+            idx = sys.argv.index("--self-test-out")
+            if idx + 1 < len(sys.argv):
+                try:
+                    Path(sys.argv[idx + 1]).write_text(
+                        json.dumps({"ok": False, "errors": [f"{type(exc).__name__}: {exc}"], "traceback": tb}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+        raise SystemExit(1)

@@ -14,6 +14,7 @@ flowchart TD
     C --> D["4단계: 교차 AI 코드 리뷰 반영 & 3단계 실전 완주 검증"]
     D --> E["5단계: 실사용 UX 다듬기 (2배 확대 · 검은 창 제거 · 실시간 맥박)"]
     E --> F["6단계: Git 버전 관리 시작 & 장시간(14권) 운전·캐시·엣지 케이스 완비"]
+    F --> G["7단계: 포터블 패키징 · 환경 진단/VRAM 튜닝 · Vision API · 원클릭 설치 · .exe 빌드 (feat/portable-packaging)"]
 ```
 
 ### 확정된 핵심 정책 및 합의 사항 (새 창에서도 반드시 유지!)
@@ -36,9 +37,16 @@ flowchart TD
    - **보류 합의 항목**: `[안정성-2]`(장시간 VRAM 단편화 정리)와 `[안정성-3]`(반쪽 면 실패 보존)은 1,500페이지 이하 기준 불필요하며 실제 3,700페이지 연속 운전으로 안정성이 입증되어 **적용하지 않고 보류하기로 합의함**.
 7. **아키텍처 단순화 및 안정·속도 우선 원칙**:
    - 초기에는 vLLM을 포함한 더 복잡한 다단계 워크플로우 확장도 고려했으나, **PaddleOCR-VL(vLLM 백엔드) + 결정론적 후처리(`postprocess.py`) 조합으로 튼튼하고 안정적이며 최대한 빠르게 동작하는 현재 구조를 유지**하기로 결정함. (불필요한 복잡성보다 장시간 실전 안정성과 변환 속도를 최우선으로 둠.)
+8. **포터블 배포 & 크로스 환경 자동 세팅 (`feat/portable-packaging` 5단계 완비)**:
+   - 앱 폴더 기준 동적 경로 + `settings.json`(기존 `D:\AI_Tools\shared_models` 자동 호환, `C:` 단일 드라이브 PC 우회 자동 해제).
+   - `SystemDoctor`(`doctor.py`) 환경 진단 + VRAM별(`8GB/12GB/16GB+`) vLLM/동시성 자동 튜닝.
+   - GPU 미달 PC용 OpenAI 호환 Vision API(`vision_api_backend.py`) + Windows DPAPI 키 암호화(`secret_store.py`).
+   - 격리형·멱등성 WSL2/vLLM 원클릭 설치기(`engine_installer.py`, `scripts/wsl/provision_distro.sh`, GUI 2탭 마법사).
+   - `PyInstaller --onedir` 포터블 `LocalBook2MD.exe` 빌드(`packaging/local_book2md.spec`, `scripts/build_portable.ps1`) + 실전 `--self-test` 무인 검증 + `dist/LocalBook2MD-win64.zip` 패키징.
 
 ### 최근 검증 상태
-- **자동화 테스트 (`pytest`)**: **62 passed, 1 skipped (총 63개 수집 — 샘플 PDF 미존재 시 1개 스킵)** (`tests/`).
+- **자동화 테스트 (`pytest`)**: **82 passed, 1 skipped (총 83개 수집 — 샘플 PDF 미존재 시 1개 스킵)** (`tests/`).
+- **포터블 빌드 스모크 검증**: `dist/LocalBook2MD/LocalBook2MD.exe --self-test` 통과 (`imports=ok`, `resources=ok`, `conversion=ok`, `doctor=ok`) → `dist/LocalBook2MD-win64.zip` (58.9 MB) 생성 확인.
 - **주의**: 테스트 실행 시 기존 `.venv`를 유지하기 위해 `& "D:\AI_Tools\pdf_to_markdown_app\.venv\Scripts\python.exe" -m pytest -v` 사용 권장 (`TEMP`/`TMP`를 `D:\AI_Tools\pdf_to_markdown_app\temp`로 지정).
 
 ---

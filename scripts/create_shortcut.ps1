@@ -1,5 +1,8 @@
 ﻿$ErrorActionPreference = "Stop"
 $appRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ((Split-Path $appRoot -Leaf) -eq "_internal" -and (Test-Path (Join-Path (Split-Path $appRoot -Parent) "LocalBook2MD.exe"))) {
+    $appRoot = Split-Path $appRoot -Parent
+}
 $desktop = [Environment]::GetFolderPath("Desktop")
 $lnkPath = Join-Path $desktop "PDF to Markdown 변환기.lnk"
 
@@ -28,13 +31,19 @@ if (Test-Path $portableExe) {
     $targetArgs = '"' + (Join-Path $appRoot "launch_gui.pyw") + '"'
 }
 
+$iconPath = Join-Path $appRoot "assets\app_icon.ico"
+if (-not (Test-Path $iconPath)) {
+    $altIcon = Join-Path $appRoot "_internal\assets\app_icon.ico"
+    if (Test-Path $altIcon) { $iconPath = $altIcon }
+}
+
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($lnkPath)
 $sc.TargetPath = $targetExec
 $sc.Arguments = $targetArgs
 $sc.WorkingDirectory = $appRoot
 $sc.WindowStyle = 1
-$sc.IconLocation = Join-Path $appRoot "assets\app_icon.ico"
+$sc.IconLocation = $iconPath
 $sc.Description = "PDF, 스캔북, 이미지 폴더, Word(.docx)를 Markdown으로 변환"
 $sc.Save()
 Write-Output "Created shortcut: $lnkPath -> $targetExec"

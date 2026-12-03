@@ -1,15 +1,15 @@
-# PDF / 스캔북 → Markdown 로컬 변환기
+# PDF / 스캔북 → Markdown 로컬 변환기 (`LocalBook2MD`)
 
-vFlat 등으로 촬영한 **스캔 PDF**, **디지털 PDF**, **스캔 이미지 폴더**, **Word(`.docx`)** 문서를 **로컬 GPU(WSL2 + vLLM + PaddleOCR-VL 1.6)**로 깔끔한 **Markdown(`.md`) + 추출 이미지(`./images/`)**으로 일괄 변환해 주는 Windows 데스크톱 프로그램입니다.
+vFlat 등으로 촬영한 **스캔 PDF**, **디지털 PDF**, **스캔 이미지 폴더**, **Word(`.docx`)** 문서를 **로컬 GPU(WSL2 + vLLM + PaddleOCR-VL 1.6)** 또는 **OpenAI 호환 Vision API(Ollama · LM Studio · OpenAI · Gemini)**로 깔끔한 **Markdown(`.md`) + 추출 이미지(`./images/`)**으로 일괄 변환해 주는 Windows 데스크톱 프로그램입니다.
 
-외부 클라우드로 문서를 전송하지 않고 내 PC 안에서만 동작하며, **C드라이브 용량을 소비하지 않도록** 모델·캐시·임시 파일·WSL 디스크를 모두 `D:` 드라이브에 격리하도록 설계되었습니다.
+외부 클라우드로 문서를 전송하지 않고 내 PC 안에서만 동작하며, 앱이 설치된 폴더(`settings.json`으로 변경 가능) 기준으로 모델·캐시·임시 파일·WSL 디스크를 깔끔하게 격리하도록 설계되었습니다. (비시스템 드라이브인 `D:` 등에 설치하면 C드라이브 용량을 소비하지 않으며, `C:` 단일 드라이브 노트북에서도 자연스럽게 동작합니다.)
 
 ---
 
 ## 목차
 
 1. [지원 입력 형식](#1-지원-입력-형식)
-2. [실행 방법 (GUI / CLI)](#2-실행-방법-gui--cli)
+2. [설치 및 실행 방법 (포터블 `.exe` / 소스 / CLI)](#2-설치-및-실행-방법-포터블-exe--소스--cli)
 3. [GUI 옵션 상세 안내](#3-gui-옵션-상세-안내)
 4. [결과물 폴더 구조와 파일 배열 방식](#4-결과물-폴더-구조와-파일-배열-방식)
 5. [추출 이미지 파일명 규칙과 정렬 원리](#5-추출-이미지-파일명-규칙과-정렬-원리)
@@ -35,24 +35,50 @@ vFlat 등으로 촬영한 **스캔 PDF**, **디지털 PDF**, **스캔 이미지 
 
 ---
 
-## 2. 실행 방법 (GUI / CLI)
+## 2. 설치 및 실행 방법 (포터블 `.exe` / 소스 / CLI)
 
-### 데스크톱 GUI (권장)
-- **`launch_gui.pyw`** 를 더블클릭하거나 바탕화면 바로가기로 실행합니다. (검은 콘솔 창 없이 순수 GUI 창만 열립니다.)
-- 바탕화면 바로가기를 다시 만들고 싶다면 PowerShell에서 아래 스크립트를 실행합니다.
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File D:\AI_Tools\pdf_to_markdown_app\scripts\create_shortcut.ps1
-  ```
+### 방법 A. 일반 사용자용 포터블 실행 파일 (`.zip` — 파이썬 설치 불필요)
+1. GitHub Releases에서 **`LocalBook2MD-win64.zip`**을 내려받아 원하는 폴더(권장: 여유 공간이 넉넉한 `D:\Tools\LocalBook2MD` 등)에 압축을 풉니다.
+2. 폴더 안의 **`LocalBook2MD.exe`**를 더블클릭하면 콘솔 창 없이 바로 GUI가 열립니다.
+3. **디지털 PDF · Word(`.docx`)**는 별도 설치 없이 즉시 변환할 수 있습니다.
+4. **스캔 PDF / 이미지 폴더 OCR 설정** (창 오른쪽 위 **`환경 진단 · 엔진 설정`** 버튼 클릭):
+   - **NVIDIA GPU 8GB+ PC**: 1번 탭에서 내 PC 사양과 VRAM 자동 튜닝(8GB/12GB/16GB+) 결과를 확인하고 **`[원클릭 AI 엔진 자동 설치]`** 버튼을 누르면, 기존 WSL이나 C드라이브를 건드리지 않고 전용 WSL2 + vLLM + PaddleOCR-VL 모델이 자동 세팅됩니다.
+   - **GPU가 없거나 6GB 이하인 PC**: 2번 탭에서 **`Vision API 모드`**를 선택해 무료 로컬 **Ollama / LM Studio** 또는 **OpenAI / Gemini** API를 연결할 수 있습니다. (입력한 API 키는 Windows 계정 전용 DPAPI로 암호화 보관됩니다.)
+   - 1번 탭의 **`[바탕화면 바로가기 만들기]`** 버튼으로 바탕화면 아이콘도 클릭 한 번으로 생성할 수 있습니다.
+
+### 방법 B. 개발자 / 소스 코드 직접 실행 (`uv`)
+```powershell
+git clone https://github.com/stagingmoments/local-book2md.git
+cd local-book2md
+uv sync
+
+# GUI 실행 (또는 launch_gui.pyw 더블클릭)
+.\.venv\Scripts\pythonw.exe launch_gui.pyw
+
+# 환경 진단 / 원클릭 AI 엔진 설치 미리보기
+.\.venv\Scripts\python.exe -m pdf_to_md.cli --doctor
+powershell -ExecutionPolicy Bypass -File scripts\setup_engine.ps1 -DryRun
+```
+
+### 방법 C. 포터블 `.exe` & `.zip` 직접 빌드하기 (개발자용)
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_portable.ps1
+```
+- `PyInstaller --onedir`로 `dist\LocalBook2MD\LocalBook2MD.exe`를 빌드한 뒤, 실제 빌드된 `.exe` 내부에서 `--self-test`(모듈·리소스·PDF/DOCX 변환·환경 진단 무인 검증)를 자동 실행하고 통과 시 `dist\LocalBook2MD-win64.zip`을 생성합니다.
 
 ### 명령줄(CLI)
 스크립트나 자동화 작업에서 직접 실행할 수도 있습니다.
 
 ```powershell
-& "D:\AI_Tools\pdf_to_markdown_app\.venv\Scripts\python.exe" -m pdf_to_md.cli "D:\Books\sample.pdf" [옵션]
+.\.venv\Scripts\python.exe -m pdf_to_md.cli "D:\Books\sample.pdf" [옵션]
 ```
 
 | CLI 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
+| `--doctor` / `--json` | 꺼짐 | OS·GPU/VRAM·WSL2·포트 환경 진단 출력 (JSON 지원) |
+| `--setup-engine` | 꺼짐 | 격리형 WSL2 AI 엔진 자동 설치 (`--dry-run`, `--force` 지원) |
+| `--backend <모드>` | `local_wsl` | OCR 엔진 선택 (`local_wsl` 또는 `vision_api`) |
+| `--api-url` / `--api-model` / `--api-key` | 설정값 | OpenAI 호환 Vision API 주소·모델·키 지정 |
 | `--max-side <px>` | `2200` | 이미지 긴 변 리사이즈 해상도 (`1400`~`2800`) |
 | `--unwarp` | 꺼짐 | 종이 굽음 펴기 보정(UVDoc) 켜기 |
 | `--no-split-spreads` | 꺼짐(분할 켜짐) | 양면 펼침 자동 분할 끄기 (가로 슬라이드·PPT용) |
