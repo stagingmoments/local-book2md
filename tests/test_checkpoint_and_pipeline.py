@@ -352,3 +352,167 @@ def test_cleanup_stale_temp_artifacts_preserves_checkpoint_cache(tmp_path: Path)
     # Crucial: 600-page checkpoint cache MUST remain completely untouched!
     assert saved_page.exists()
 
+
+def test_pipeline_prunes_stale_images_when_page_range_shrinks(tmp_path: Path):
+    img_dir = tmp_path / "range_book"
+    img_dir.mkdir()
+    for name in ("p1.png", "p2.png"):
+        im = Image.new("RGB", (600, 900), "white")
+        for x in range(50, 500):
+            for y in range(50, 500):
+                im.putpixel((x, y), (25, 25, 25))
+        im.save(img_dir / name)
+
+    class ImgBackend:
+        def process_page(self, image_path: Path, page_number: int, options: ConversionOptions):
+            return {
+                "blocks": [
+                    {"block_label": "image", "block_content": "", "block_bbox": [50, 50, 450, 450]},
+                    {"block_label": "text", "block_content": f"Page {page_number}", "block_bbox": [50, 500, 450, 600]},
+                ]
+            }
+
+    cache_root = tmp_path / "cache"
+    temp_root = tmp_path / "temp"
+    runner = ConversionJobRunner(ocr_backend=ImgBackend())
+
+    # Full run (1..2) writes two images
+    opts_full = ConversionOptions(page_range=(1, 2), cache_dir=cache_root, temp_dir=temp_root)
+    s1 = runner.convert_file(img_dir, opts_full)
+    imgs_dir = s1.output_md.parent / "images"
+    assert len(list(imgs_dir.iterdir())) == 2
+
+    # Reduced range (1..1) must prune stale p0002 image
+    opts_small = ConversionOptions(page_range=(1, 1), cache_dir=cache_root, temp_dir=temp_root)
+    runner.convert_file(img_dir, opts_small)
+    remaining = [p.name for p in imgs_dir.iterdir()]
+    assert len(remaining) == 1
+    assert "p0001" in remaining[0]
+
+
+def test_pipeline_no_raw_png_saves_and_prefetch_runs_concurrently(monkeypatch, tmp_path: Path):
+    import threading
+    from pdf_to_md import input_router
+
+    pdf_path = tmp_path / "scan2.pdf"
+    # Build 2-page blank-looking scan PDF (rendered to RGB)
+    objects = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    c1 = add_obj(b"<< /Length 36 >>\nstream\n0 0 0 rg\n100 200 350 400 re\nf\nendstream")
+    c2 = add_obj(b"<< /Length 36 >>\nstream\n0 0 0 rg\n100 200 350 400 re\nf\nendstream")
+    pages_id = add_obj(b"")
+    p1 = add_obj(f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] /Contents {c1} 0 R >>".encode())
+    p2 = add_obj(f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] /Contents {c2} 0 R >>".encode())
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>".encode()
+    catalog_id = add_obj(f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode())
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode() + body + b"\nendobj\n")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer\n<< /Size {len(objects)+1} /Root {catalog_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode())
+    pdf_path.write_bytes(bytes(out))
+
+    # Ensure raw_p*.png disk save function render_pdf_page is NEVER called by pipeline
+    monkeypatch.setattr(
+        input_router,
+        "render_pdf_page",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("raw PNG save must not be called")),
+    )
+
+    page2_prepped_during_page1_ocr = threading.Event()
+    orig_render_im = input_router.render_pdf_page_image
+
+    def tracked_render_im(pdf_source, page_number, target_height_px=2600):
+        im = orig_render_im(pdf_source, page_number, target_height_px=target_height_px)
+        if page_number == 2:
+            page2_prepped_during_page1_ocr.set()
+        return im
+
+    monkeypatch.setattr("pdf_to_md.pipeline.render_pdf_page_image", tracked_render_im)
+
+    class PrefetchCheckBackend(FakeOcrBackend):
+        def process_page(self, image_path: Path, page_number: int, options: ConversionOptions):
+            assert image_path.exists()
+            assert not (image_path.parent / f"raw_p{page_number:04d}.png").exists()
+            if page_number == 1:
+                assert page2_prepped_during_page1_ocr.wait(timeout=3.0)
+            return super().process_page(image_path, page_number, options)
+
+    opts = ConversionOptions(cache_dir=tmp_path / "cache", temp_dir=tmp_path / "temp")
+    summary = ConversionJobRunner(ocr_backend=PrefetchCheckBackend()).convert_file(pdf_path, opts)
+    assert summary.error is None
+    assert summary.processed_pages == 2
+
+
+def test_pipeline_isolates_decompression_bomb_without_gpu_recovery(monkeypatch, tmp_path: Path):
+    img_dir = tmp_path / "bomb_imgs"
+    img_dir.mkdir()
+    im = Image.new("RGB", (600, 900), "white")
+    for x in range(100, 300):
+        for y in range(100, 300):
+            im.putpixel((x, y), (10, 10, 10))
+    im.save(img_dir / "p1.png")
+    im.save(img_dir / "p2.png")
+
+    orig_open = Image.open
+
+    def bomb_on_p1(fp, *a, **kw):
+        if Path(fp).name == "p1.png":
+            raise Image.DecompressionBombError("Simulated bomb")
+        return orig_open(fp, *a, **kw)
+
+    monkeypatch.setattr("pdf_to_md.pipeline.Image.open", bomb_on_p1)
+
+    recover_calls: list[int] = []
+
+    class SpyEngine:
+        def is_vllm_ready(self, timeout_s=2.0):
+            recover_calls.append(1)
+            return False
+
+        def ensure_ready(self, **kw):
+            recover_calls.append(2)
+            return True
+
+        def shutdown(self, terminate_wsl=True):
+            pass
+
+    opts = ConversionOptions(cache_dir=tmp_path / "cache", temp_dir=tmp_path / "temp")
+    summary = ConversionJobRunner(ocr_backend=FakeOcrBackend(), engine_manager=SpyEngine()).convert_file(img_dir, opts)
+    assert summary.failed_pages == [1]
+    assert summary.processed_pages == 1
+    assert recover_calls == []
+
+
+def test_pipeline_cancel_during_classify_skips_failed_log(monkeypatch, tmp_path: Path):
+    import threading
+    from pdf_to_md import input_router
+
+    pdf_path = tmp_path / "big.pdf"
+    _make_mixed_pdf(pdf_path)
+    cancel_ev = threading.Event()
+    orig_classify = input_router.classify_pdf_pages
+
+    def cancel_mid_classify(p, **kw):
+        # Simulate user clicking Cancel mid-classification of a large PDF
+        cancel_ev.set()
+        return orig_classify(p, **kw)
+
+    monkeypatch.setattr("pdf_to_md.pipeline.classify_pdf_pages", cancel_mid_classify)
+
+    opts = ConversionOptions(cache_dir=tmp_path / "cache", temp_dir=tmp_path / "temp")
+    summary = ConversionJobRunner(ocr_backend=FakeOcrBackend()).convert_file(pdf_path, opts, cancel_event=cancel_ev)
+    assert summary.cancelled is True
+    assert summary.error is None
+    out_dir = tmp_path / "big_md"
+    assert not (out_dir / "failed_pages.jsonl").exists()
+

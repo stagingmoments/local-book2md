@@ -37,6 +37,32 @@ def test_wsl_engine_manager_commands_and_readiness(monkeypatch):
     assert any("wsl" in c[0].lower() and "-t" in c and "pdf-ocr-vllm" in c for c in calls)
 
 
+def test_wsl_engine_manager_quotes_single_quotes_in_script_path(monkeypatch, tmp_path: Path):
+    captured_cmds: list[list[str]] = []
+
+    class DummyProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: (captured_cmds.append(cmd), DummyProc())[1])
+
+    tricky_root = tmp_path / "User's Tools"
+    wsl_dir = tricky_root / "scripts" / "wsl"
+    wsl_dir.mkdir(parents=True)
+    (wsl_dir / "run_vllm_fg.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (wsl_dir / "stop_vllm.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    monkeypatch.setattr("pdf_to_md.wsl_engine.APP_ROOT", tricky_root)
+
+    mgr = WslEngineManager(ConversionOptions(temp_dir=tmp_path / "temp"))
+    mgr.start_vllm()
+    assert len(captured_cmds) == 1
+    bash_script = captured_cmds[0][-1]
+    assert "User'\"'\"'s Tools" in bash_script
+
+
 def test_wsl_paddle_ocr_client_uses_env_without_shell_path_expansion(monkeypatch, tmp_path: Path):
     import io
 

@@ -76,6 +76,7 @@ class SingleInstanceBridge(QtCore.QObject):
 
     def start(self) -> bool:
         QtNetwork.QLocalServer.removeServer(self._server_name)
+        self._server.setSocketOptions(QtNetwork.QLocalServer.SocketOption.UserAccessOption)
         return self._server.listen(self._server_name)
 
     def close(self) -> None:

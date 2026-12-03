@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import inspect
 import shutil
 import threading
@@ -30,7 +31,7 @@ from pdf_to_md.input_router import (
     classify_pdf_pages,
     convert_docx,
     prepare_image_folder_tasks,
-    render_pdf_page,
+    render_pdf_page_image,
 )
 from pdf_to_md.ocr_client import WslPaddleOcrClient
 from pdf_to_md.postprocess import (
@@ -38,6 +39,7 @@ from pdf_to_md.postprocess import (
     assemble_document,
     blocks_to_page_result,
     clean_digital_pages,
+    prune_unreferenced_images,
 )
 from pdf_to_md.power_guard import SystemSleepGuard
 from pdf_to_md.preprocess import preprocess_page_image
@@ -108,6 +110,25 @@ def _call_backend_process_page(
     return backend.process_page(image_path, page_number, options)
 
 
+@dataclass
+class _PreparedScanPage:
+    """Holds preprocessed half-page PNG paths and in-memory PIL images ready for OCR and cropping."""
+
+    halves: list[tuple[str | None, Path, Image.Image]]
+
+    def close(self, unlink_files: bool = False) -> None:
+        for _, pre_path, half_img in self.halves:
+            try:
+                half_img.close()
+            except Exception:
+                pass
+            if unlink_files:
+                try:
+                    pre_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
 class ConversionJobRunner:
     """Coordinates routing, preprocessing, checkpointing, OCR, assembly, and batch error isolation."""
 
@@ -123,6 +144,103 @@ class ConversionJobRunner:
         if cb is not None:
             cb(event, payload)
 
+    def _prepare_scan_page(
+        self,
+        task: PageTask,
+        pdf_doc: pdfium.PdfDocument | None,
+        source_path: Path,
+        options: ConversionOptions,
+        job_temp_dir: Path,
+        cancel_event: threading.Event | None,
+    ) -> _PreparedScanPage:
+        """Render or open a scan page in memory, preprocess halves, and write fast-compressed PNGs."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("OCR preparation cancelled by user")
+
+        if task.image_path is not None:
+            try:
+                with Image.open(task.image_path) as im:
+                    processed_halves = preprocess_page_image(
+                        im,
+                        max_side=options.max_side,
+                        auto_split_spreads=options.auto_split_spreads,
+                        right_to_left=options.right_to_left,
+                    )
+            except (Image.DecompressionBombError, Image.UnidentifiedImageError) as exc:
+                raise ValueError(
+                    f"허용 해상도를 초과했거나 손상된 이미지입니다 ({task.image_path.name}): {exc}"
+                ) from exc
+        else:
+            raw_im = render_pdf_page_image(
+                pdf_doc if pdf_doc is not None else source_path,
+                task.page_number,
+                target_height_px=max(2600, options.max_side),
+            )
+            try:
+                processed_halves = preprocess_page_image(
+                    raw_im,
+                    max_side=options.max_side,
+                    auto_split_spreads=options.auto_split_spreads,
+                    right_to_left=options.right_to_left,
+                )
+            finally:
+                raw_im.close()
+
+        saved_halves: list[tuple[str | None, Path, Image.Image]] = []
+        try:
+            for sub_idx, (side_tag, half_img) in enumerate(processed_halves, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("OCR preparation cancelled by user")
+                pre_path = job_temp_dir / f"pre_p{task.page_number:04d}_{sub_idx}.png"
+                pre_path.parent.mkdir(parents=True, exist_ok=True)
+                half_img.save(pre_path, format="PNG", compress_level=1)
+                saved_halves.append((side_tag, pre_path, half_img))
+            return _PreparedScanPage(halves=saved_halves)
+        except BaseException:
+            for _, p, img in saved_halves:
+                try:
+                    img.close()
+                except Exception:
+                    pass
+                p.unlink(missing_ok=True)
+            raise
+
+    def _ocr_prepared_halves(
+        self,
+        prepared: _PreparedScanPage,
+        page_number: int,
+        options: ConversionOptions,
+        backend: OcrBackend,
+        images_dir: Path,
+        image_prefix: str,
+        cancel_event: threading.Event | None,
+    ) -> list[PageRenderResult]:
+        if not prepared.halves:
+            return [PageRenderResult(pdf_page=page_number, book_page=None, markdown="")]
+
+        sub_results: list[PageRenderResult] = []
+        base_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
+        for sub_idx, (side_tag, pre_path, half_img) in enumerate(prepared.halves, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("OCR cancelled by user")
+
+            ocr_resp = _call_backend_process_page(backend, pre_path, page_number, options, cancel_event)
+            blocks = ocr_resp.get("blocks", [])
+            sub_prefix = f"{base_prefix}s{sub_idx}"
+            sub_res = blocks_to_page_result(
+                blocks=blocks,
+                pdf_page=page_number,
+                source_image_path=pre_path,
+                images_dir=images_dir,
+                image_prefix=sub_prefix,
+                min_image_px=options.min_image_px,
+                sub_page=side_tag,
+                source_image=half_img,
+            )
+            sub_results.append(sub_res)
+
+        return sub_results
+
     def _process_scan_task(
         self,
         task: PageTask,
@@ -135,52 +253,26 @@ class ConversionJobRunner:
         job_temp_dir: Path,
         cancel_event: threading.Event | None,
     ) -> list[PageRenderResult]:
-        if task.image_path is not None:
-            raw_img_path = task.image_path
-        else:
-            raw_img_path = render_pdf_page(
-                pdf_doc if pdf_doc is not None else source_path,
-                task.page_number,
-                job_temp_dir / f"raw_p{task.page_number:04d}.png",
-                target_height_px=max(2600, options.max_side),
-            )
-
-        with Image.open(raw_img_path) as im:
-            processed_halves = preprocess_page_image(
-                im,
-                max_side=options.max_side,
-                auto_split_spreads=options.auto_split_spreads,
-                right_to_left=options.right_to_left,
-            )
-
-        if not processed_halves:
-            return [PageRenderResult(pdf_page=task.page_number, book_page=None, markdown="")]
-
-        sub_results: list[PageRenderResult] = []
-        base_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
-        for sub_idx, (side_tag, half_img) in enumerate(processed_halves, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("OCR cancelled by user")
-
-            pre_path = job_temp_dir / f"pre_p{task.page_number:04d}_{sub_idx}.png"
-            pre_path.parent.mkdir(parents=True, exist_ok=True)
-            half_img.save(pre_path)
-
-            ocr_resp = _call_backend_process_page(backend, pre_path, task.page_number, options, cancel_event)
-            blocks = ocr_resp.get("blocks", [])
-            sub_prefix = f"{base_prefix}s{sub_idx}"
-            sub_res = blocks_to_page_result(
-                blocks=blocks,
-                pdf_page=task.page_number,
-                source_image_path=pre_path,
+        prepared = self._prepare_scan_page(
+            task=task,
+            pdf_doc=pdf_doc,
+            source_path=source_path,
+            options=options,
+            job_temp_dir=job_temp_dir,
+            cancel_event=cancel_event,
+        )
+        try:
+            return self._ocr_prepared_halves(
+                prepared=prepared,
+                page_number=task.page_number,
+                options=options,
+                backend=backend,
                 images_dir=images_dir,
-                image_prefix=sub_prefix,
-                min_image_px=options.min_image_px,
-                sub_page=side_tag,
+                image_prefix=image_prefix,
+                cancel_event=cancel_event,
             )
-            sub_results.append(sub_res)
-
-        return sub_results
+        finally:
+            prepared.close(unlink_files=True)
 
     def _convert_single(
         self,
@@ -245,6 +337,7 @@ class ConversionJobRunner:
                     min_digital_chars=opts.min_digital_chars,
                     page_range=opts.page_range,
                     force_ocr=opts.force_ocr,
+                    cancel_event=cancel_event,
                 )
                 title = sanitize_stem(source_path.stem)
             else:
@@ -269,9 +362,37 @@ class ConversionJobRunner:
             processed = 0
             was_cancelled = False
 
-            pdf_doc: pdfium.PdfDocument | None = None
-            if is_pdf and any(t.kind == "scan" for t in tasks):
-                pdf_doc = pdfium.PdfDocument(str(source_path))
+            has_scan_tasks = any(t.kind == "scan" for t in tasks)
+            prep_executor: concurrent.futures.ThreadPoolExecutor | None = (
+                concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="page-prep")
+                if has_scan_tasks
+                else None
+            )
+            prep_doc_holder: list[pdfium.PdfDocument | None] = [None]
+            pending_prep: tuple[int, concurrent.futures.Future[_PreparedScanPage]] | None = None
+
+            def _prep_on_worker(scan_task: PageTask) -> _PreparedScanPage:
+                if is_pdf and prep_doc_holder[0] is None:
+                    prep_doc_holder[0] = pdfium.PdfDocument(str(source_path))
+                return self._prepare_scan_page(
+                    task=scan_task,
+                    pdf_doc=prep_doc_holder[0],
+                    source_path=source_path,
+                    options=opts,
+                    job_temp_dir=job_temp_dir,
+                    cancel_event=cancel_event,
+                )
+
+            def _close_prep_doc_on_worker() -> None:
+                if prep_doc_holder[0] is not None:
+                    prep_doc_holder[0].close()
+                    prep_doc_holder[0] = None
+
+            def _find_next_uncached_scan(start_pos: int) -> PageTask | None:
+                for cand in tasks[start_pos:]:
+                    if cand.kind == "scan" and not checkpoint._page_file(cand.page_number).exists():
+                        return cand
+                return None
 
             try:
                 for idx, task in enumerate(tasks, start=1):
@@ -281,6 +402,14 @@ class ConversionJobRunner:
 
                     cached = checkpoint.load_page(task.page_number, images_dir=images_dir)
                     if cached is not None:
+                        if pending_prep is not None and pending_prep[0] == task.page_number:
+                            _, stale_fut = pending_prep
+                            pending_prep = None
+                            if not stale_fut.cancel():
+                                try:
+                                    stale_fut.result().close(unlink_files=True)
+                                except Exception:
+                                    pass
                         page_results.extend(cached)
                         processed += 1
                         self._emit(
@@ -298,48 +427,69 @@ class ConversionJobRunner:
                         if task.kind == "digital":
                             sub_results = [digital_cleaned_map[task.page_number]]
                         else:
-                            backend = ensure_gpu_backend()
-                            self._emit(
-                                progress_cb,
-                                "status_update",
-                                phase="ocr",
-                                page=idx,
-                                total_pages=total_pages,
-                                message=f"{idx} / {total_pages}쪽 읽는 중...",
-                            )
+                            assert prep_executor is not None
+                            if pending_prep is not None and pending_prep[0] == task.page_number:
+                                _, fut = pending_prep
+                                pending_prep = None
+                                prepared = fut.result()
+                            else:
+                                prepared = prep_executor.submit(_prep_on_worker, task).result()
+
                             try:
-                                sub_results = self._process_scan_task(
-                                    task=task,
-                                    pdf_doc=pdf_doc,
-                                    source_path=source_path,
-                                    options=opts,
-                                    backend=backend,
-                                    images_dir=images_dir,
-                                    image_prefix=image_prefix,
-                                    job_temp_dir=job_temp_dir,
-                                    cancel_event=cancel_event,
-                                )
-                            except InterruptedError:
-                                raise
-                            except Exception:
-                                if recover_gpu_backend is None or (
-                                    cancel_event is not None and cancel_event.is_set()
-                                ):
-                                    raise
-                                recovered = recover_gpu_backend()
-                                if recovered is None:
-                                    raise
-                                sub_results = self._process_scan_task(
-                                    task=task,
-                                    pdf_doc=pdf_doc,
-                                    source_path=source_path,
-                                    options=opts,
-                                    backend=recovered,
-                                    images_dir=images_dir,
-                                    image_prefix=image_prefix,
-                                    job_temp_dir=job_temp_dir,
-                                    cancel_event=cancel_event,
-                                )
+                                if not prepared.halves:
+                                    sub_results = [
+                                        PageRenderResult(pdf_page=task.page_number, book_page=None, markdown="")
+                                    ]
+                                else:
+                                    backend = ensure_gpu_backend()
+                                    if pending_prep is None and (
+                                        cancel_event is None or not cancel_event.is_set()
+                                    ):
+                                        next_scan = _find_next_uncached_scan(idx)
+                                        if next_scan is not None:
+                                            pending_prep = (
+                                                next_scan.page_number,
+                                                prep_executor.submit(_prep_on_worker, next_scan),
+                                            )
+                                    self._emit(
+                                        progress_cb,
+                                        "status_update",
+                                        phase="ocr",
+                                        page=idx,
+                                        total_pages=total_pages,
+                                        message=f"{idx} / {total_pages}쪽 읽는 중...",
+                                    )
+                                    try:
+                                        sub_results = self._ocr_prepared_halves(
+                                            prepared=prepared,
+                                            page_number=task.page_number,
+                                            options=opts,
+                                            backend=backend,
+                                            images_dir=images_dir,
+                                            image_prefix=image_prefix,
+                                            cancel_event=cancel_event,
+                                        )
+                                    except InterruptedError:
+                                        raise
+                                    except Exception:
+                                        if recover_gpu_backend is None or (
+                                            cancel_event is not None and cancel_event.is_set()
+                                        ):
+                                            raise
+                                        recovered = recover_gpu_backend()
+                                        if recovered is None:
+                                            raise
+                                        sub_results = self._ocr_prepared_halves(
+                                            prepared=prepared,
+                                            page_number=task.page_number,
+                                            options=opts,
+                                            backend=recovered,
+                                            images_dir=images_dir,
+                                            image_prefix=image_prefix,
+                                            cancel_event=cancel_event,
+                                        )
+                            finally:
+                                prepared.close(unlink_files=True)
                         checkpoint.save_page(task.page_number, sub_results)
                         page_results.extend(sub_results)
                         processed += 1
@@ -384,8 +534,20 @@ class ConversionJobRunner:
                             preview=f"오류 ({task.page_number}쪽 건너뜀)",
                         )
             finally:
-                if pdf_doc is not None:
-                    pdf_doc.close()
+                if pending_prep is not None:
+                    _, leftover_fut = pending_prep
+                    pending_prep = None
+                    if not leftover_fut.cancel():
+                        try:
+                            leftover_fut.result().close(unlink_files=True)
+                        except Exception:
+                            pass
+                if prep_executor is not None:
+                    try:
+                        prep_executor.submit(_close_prep_doc_on_worker).result()
+                    except Exception:
+                        pass
+                    prep_executor.shutdown(wait=True)
                 shutil.rmtree(job_temp_dir, ignore_errors=True)
 
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -402,6 +564,14 @@ class ConversionJobRunner:
                 options=opts,
             )
             md_path.write_text(final_md, encoding="utf-8")
+            if not was_cancelled:
+                prune_unreferenced_images(
+                    images_dir,
+                    final_md,
+                    image_prefix=image_prefix,
+                    out_dir=out_dir,
+                    current_md_path=md_path,
+                )
             if opts.output_dir_mode == "single_folder":
                 record_single_folder_source(out_dir, md_path.name, source_path)
 
@@ -413,6 +583,14 @@ class ConversionJobRunner:
                 failed_pages=failed_pages,
                 elapsed_s=round(time.perf_counter() - t0, 2),
                 cancelled=was_cancelled,
+                redirected_from_c=redirected,
+            )
+        except InterruptedError:
+            return JobSummary(
+                source_path=source_path,
+                output_md=None,
+                elapsed_s=round(time.perf_counter() - t0, 2),
+                cancelled=True,
                 redirected_from_c=redirected,
             )
         except Exception as exc:
@@ -440,12 +618,15 @@ class ConversionJobRunner:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> JobSummary:
-        return self.convert_batch(
+        results = self.convert_batch(
             [Path(source_path)],
             options=options,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
-        )[0]
+        )
+        if not results:
+            return JobSummary(source_path=Path(source_path), cancelled=True)
+        return results[0]
 
     def convert_batch(
         self,

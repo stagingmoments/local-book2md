@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
@@ -16,8 +18,16 @@ import pypdfium2 as pdfium
 from PIL import Image
 
 from pdf_to_md.config import ConversionOptions, safe_asset_prefix, sanitize_stem
-from pdf_to_md.postprocess import escape_generics_outside_code
+from pdf_to_md.postprocess import (
+    escape_generics_outside_code,
+    prune_unreferenced_images,
+    sanitize_html_outside_code,
+)
 from pdf_to_md.preprocess import collect_image_folder
+
+MAX_DOCX_XML_BYTES = 50 * 1024 * 1024
+MAX_DOCX_IMAGE_BYTES = 30 * 1024 * 1024
+MAX_DOCX_TOTAL_BYTES = 250 * 1024 * 1024
 
 PageKind = Literal["digital", "scan"]
 
@@ -83,6 +93,7 @@ def classify_pdf_pages(
     min_digital_chars: int = 20,
     page_range: tuple[int, int] | None = None,
     force_ocr: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> list[PageTask]:
     """Inspect each PDF page via pypdfium2 and route digital text vs scanned image pages."""
     doc = _open_pdf_document(pdf_path)
@@ -91,6 +102,8 @@ def classify_pdf_pages(
         selected = slice_page_range(total, page_range)
         tasks: list[PageTask] = []
         for pno in selected:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("PDF classification cancelled by user")
             if force_ocr:
                 tasks.append(PageTask(page_number=pno, kind="scan", source_name=pdf_path.name))
                 continue
@@ -114,14 +127,12 @@ def classify_pdf_pages(
         doc.close()
 
 
-def render_pdf_page(
+def render_pdf_page_image(
     pdf_source: Path | pdfium.PdfDocument,
     page_number: int,
-    out_path: Path,
     target_height_px: int = 2600,
-) -> Path:
-    """Render a single 1-based PDF page via pypdfium2, scaling oversized scan pt sizes safely."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+) -> Image.Image:
+    """Render a single 1-based PDF page via pypdfium2 directly to an in-memory RGB PIL Image."""
     owns_doc = not isinstance(pdf_source, pdfium.PdfDocument)
     doc = pdfium.PdfDocument(str(pdf_source)) if owns_doc else pdf_source
     try:
@@ -130,14 +141,28 @@ def render_pdf_page(
             _, h_pt = page.get_size()
             scale = min(3.0, max(0.25, float(target_height_px) / max(1.0, float(h_pt))))
             bmp = page.render(scale=scale)
-            im = bmp.to_pil().convert("RGB")
-            im.save(out_path)
-            return out_path
+            return bmp.to_pil().convert("RGB")
         finally:
             page.close()
     finally:
         if owns_doc:
             doc.close()
+
+
+def render_pdf_page(
+    pdf_source: Path | pdfium.PdfDocument,
+    page_number: int,
+    out_path: Path,
+    target_height_px: int = 2600,
+) -> Path:
+    """Render a single 1-based PDF page via pypdfium2 and save to out_path."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im = render_pdf_page_image(pdf_source, page_number, target_height_px=target_height_px)
+    try:
+        im.save(out_path)
+        return out_path
+    finally:
+        im.close()
 
 
 def prepare_image_folder_tasks(
@@ -210,6 +235,44 @@ def _format_docx_run(run_elem: ET.Element, w_ns: str) -> str:
     return raw
 
 
+def _read_zip_member_limited(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_bytes: int,
+    remaining_budget: list[int],
+) -> bytes:
+    """Read a ZIP member while enforcing per-entry and cumulative uncompressed byte caps."""
+    info = zf.getinfo(member)
+    if info.file_size > max_bytes or info.file_size > remaining_budget[0]:
+        raise ValueError(f".docx 내부 항목 크기가 안전 한도를 초과했습니다 ({member}).")
+
+    chunks: list[bytes] = []
+    total_read = 0
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes or total_read > remaining_budget[0]:
+                raise ValueError(f".docx 압축 해제 크기가 안전 한도를 초과했습니다 ({member}).")
+            chunks.append(chunk)
+    remaining_budget[0] -= total_read
+    return b"".join(chunks)
+
+
+def _validate_docx_zip_header_budget(docx_path: Path, max_total_bytes: int = MAX_DOCX_TOTAL_BYTES) -> None:
+    """Reject .docx archives whose declared uncompressed contents exceed max_total_bytes."""
+    with zipfile.ZipFile(docx_path, "r") as zf:
+        total_declared = 0
+        for info in zf.infolist():
+            if info.file_size > MAX_DOCX_XML_BYTES and info.filename.lower().endswith((".xml", ".rels")):
+                raise ValueError(f".docx 내부 XML 크기가 안전 한도를 초과했습니다 ({info.filename}).")
+            total_declared += max(0, info.file_size)
+            if total_declared > max_total_bytes:
+                raise ValueError(".docx 전체 압축 해제 크기가 안전 한도(250MB)를 초과했습니다.")
+
+
 def parse_docx_xml(
     docx_path: Path,
     images_dir: Path,
@@ -225,18 +288,26 @@ def parse_docx_xml(
     saved_images: list[Path] = []
     images_dir.mkdir(parents=True, exist_ok=True)
     safe_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
+    remaining_budget = [MAX_DOCX_TOTAL_BYTES]
 
     with zipfile.ZipFile(docx_path, "r") as zf:
+        zip_names = set(zf.namelist())
         rels_map: dict[str, str] = {}
-        if "word/_rels/document.xml.rels" in zf.namelist():
-            rels_root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
+        if "word/_rels/document.xml.rels" in zip_names:
+            rels_bytes = _read_zip_member_limited(
+                zf, "word/_rels/document.xml.rels", MAX_DOCX_XML_BYTES, remaining_budget
+            )
+            rels_root = ET.fromstring(rels_bytes)
             for rel in rels_root:
                 rid = rel.attrib.get("Id")
                 target = rel.attrib.get("Target", "")
                 if rid and target:
                     rels_map[rid] = target
 
-        doc_root = ET.fromstring(zf.read("word/document.xml"))
+        doc_bytes = _read_zip_member_limited(
+            zf, "word/document.xml", MAX_DOCX_XML_BYTES, remaining_budget
+        )
+        doc_root = ET.fromstring(doc_bytes)
         body = doc_root.find(f"{{{w_ns}}}body")
         if body is None:
             return "", []
@@ -253,14 +324,19 @@ def parse_docx_xml(
                     rid = blip.attrib.get(f"{{{r_ns}}}embed")
                     if not rid or rid not in rels_map:
                         continue
-                    rel_target = rels_map[rid].lstrip("/")
-                    zip_member = rel_target if rel_target.startswith("word/") else f"word/{rel_target}"
-                    if zip_member not in zf.namelist():
+                    rel_target = rels_map[rid].replace("\\", "/").lstrip("/")
+                    raw_member = rel_target if rel_target.startswith("word/") else f"word/{rel_target}"
+                    zip_member = posixpath.normpath(raw_member)
+                    if zip_member.startswith("..") or zip_member not in zip_names:
                         continue
+                    img_bytes = _read_zip_member_limited(
+                        zf, zip_member, MAX_DOCX_IMAGE_BYTES, remaining_budget
+                    )
                     img_counter += 1
-                    ext = Path(zip_member).suffix or ".png"
+                    raw_ext = Path(zip_member).suffix.lower()
+                    ext = raw_ext if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_ext) else ".png"
                     dst = images_dir / f"{safe_prefix}docx_img_{img_counter:03d}{ext}"
-                    dst.write_bytes(zf.read(zip_member))
+                    dst.write_bytes(img_bytes)
                     if _is_large_enough_image(dst, min_image_px):
                         saved_images.append(dst)
                         lines.append(f"![Image](./images/{dst.name})")
@@ -407,6 +483,7 @@ def convert_docx(
     stem = sanitize_stem(docx_path.stem)
     md_path = out_dir / (md_filename or f"{stem}.md")
 
+    _validate_docx_zip_header_budget(docx_path)
     pandoc = find_pandoc_executable()
     body_md = ""
     used_fallback = False
@@ -459,6 +536,7 @@ def convert_docx(
             image_prefix=image_prefix,
         )
 
+    body_md = sanitize_html_outside_code(body_md)
     if options.include_frontmatter:
         fm = (
             "---\n"
@@ -472,4 +550,11 @@ def convert_docx(
         full_md = body_md + "\n"
 
     md_path.write_text(full_md, encoding="utf-8")
+    prune_unreferenced_images(
+        images_dir,
+        full_md,
+        image_prefix=image_prefix,
+        out_dir=out_dir,
+        current_md_path=md_path,
+    )
     return md_path

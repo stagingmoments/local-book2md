@@ -34,7 +34,7 @@ flowchart TD
    - **보류 합의 항목**: `[안정성-2]`(장시간 VRAM 단편화 정리)와 `[안정성-3]`(반쪽 면 실패 보존)은 1,500페이지 이하 기준 불필요하며 실제 3,700페이지 연속 운전으로 안정성이 입증되어 **적용하지 않고 보류하기로 합의함**.
 
 ### 최근 검증 상태
-- **자동화 테스트 (`pytest`)**: **51개 항목 전체 통과** (`tests/`).
+- **자동화 테스트 (`pytest`)**: **60 passed, 1 skipped (총 61개 수집 — 샘플 PDF 미존재 시 1개 스킵)** (`tests/`).
 - **주의**: 테스트 실행 시 기존 `.venv`를 유지하기 위해 `& "D:\AI_Tools\pdf_to_markdown_app\.venv\Scripts\python.exe" -m pytest -v` 사용 권장 (`TEMP`/`TMP`를 `D:\AI_Tools\pdf_to_markdown_app\temp`로 지정).
 
 ---
@@ -42,17 +42,17 @@ flowchart TD
 ## Part 2. 5대 영역 점검 체크리스트 (현재 진행 현황)
 
 ### 영역 1. 보안 (Security) 체크포인트
-- [ ] **[보안-1] 워드(`.docx`) 압축 폭탄(Zip Bomb) 크기 상한 방어** (`src/pdf_to_md/input_router.py` `parse_docx_xml`)
-- [ ] **[보안-2] 초고해상도 비정상 이미지(Decompression Bomb) 예외 처리** (`src/pdf_to_md/pipeline.py`, `postprocess.py`)
-- [ ] **[보안-3] 변환된 마크다운 내 HTML 이벤트 속성(`onerror=` 등) 정화** (`src/pdf_to_md/postprocess.py`)
-- [ ] **[보안-4] 단일 실행 로컬 파이프(`QLocalServer`) 현재 윈도우 계정 전용 잠금** (`src/pdf_to_md/gui.py` `SingleInstanceBridge.start`)
-- [ ] **[보안-5] WSL 실행 스크립트 경로 작은따옴표(`'`) 이스케이프 보강** (`src/pdf_to_md/wsl_engine.py`)
+- [x] **[보안-1] 워드(`.docx`) 압축 폭탄(Zip Bomb) 크기 상한 방어** *(완료 — `input_router.py` `_read_zip_member_limited`, `_validate_docx_zip_header_budget`)*
+- [x] **[보안-2] 초고해상도 비정상 이미지(Decompression Bomb) 예외 처리** *(완료 — `pipeline.py`, `postprocess.py`)*
+- [x] **[보안-3] 변환된 마크다운 내 HTML 이벤트 속성(`onerror=` 등) 정화** *(완료 — `postprocess.py` `sanitize_html_outside_code`)*
+- [x] **[보안-4] 단일 실행 로컬 파이프(`QLocalServer`) 현재 윈도우 계정 전용 잠금** *(완료 — `gui.py` `SingleInstanceBridge.start` `UserAccessOption`)*
+- [x] **[보안-5] WSL 실행 스크립트 경로 작은따옴표(`'`) 이스케이프 보강** *(완료 — `wsl_engine.py` `shlex.quote`)*
 
 ### 영역 2. 캐시 · 저장소 관리 (Cache & Storage) 체크포인트
 - [x] ⭐ **[캐시-1] 누적되는 이어하기 캐시(`cache/jobs/`) 정리 기능 및 용량 표시** *(완료 — `checkpoint.py`, `gui.py`)*
 - [x] ⭐ **[캐시-2] `지정 단일 폴더에 모으기` 모드에서 파일명 중복 덮어쓰기 방지** *(완료 — `config.py`, `pipeline.py`)*
 - [x] **[캐시-3] 비정상 강제 종료 후 남은 `temp/job_*` 임시 이미지 시작 시 자동 청소** *(완료 — `checkpoint.py`, `gui.py`)*
-- [ ] **[캐시-4] 페이지 범위를 줄여 재변환할 때 예전 추출 이미지 잔류 정리** (`src/pdf_to_md/postprocess.py`)
+- [x] **[캐시-4] 페이지 범위를 줄여 재변환할 때 예전 추출 이미지 잔류 정리** *(완료 — `postprocess.py` `prune_unreferenced_images`, `pipeline.py`, `input_router.py`)*
 
 ### 영역 3. 메모리 · 프로세스 안정성 (Memory & Stability) 체크포인트
 - [x] ⭐ **[안정성-1] 장시간 변환 중 윈도우 '본체 절전 모드(수면)' 자동 방지** *(완료 — `power_guard.py`, `pipeline.py`)*
@@ -60,9 +60,9 @@ flowchart TD
 - [ ] **[안정성-3] 양면 스캔 한 장 중 한쪽 면만 일시 오류 났을 때 면 단위 보존** *(사용자 합의: 단순·안전성 유지 위해 보류)*
 
 ### 영역 4. 속도 · 효율성 (Speed & Efficiency) 체크포인트
-- [ ] ⭐ **[속도-1] 임시 PNG 이중 저장·압축 제거로 대량 변환 시간 단축 (2,000장 기준 약 30분 절약)** (`src/pdf_to_md/input_router.py`, `pipeline.py`)
-- [ ] **[속도-2] 다음 페이지 CPU 자르기와 현재 페이지 GPU 읽기 동시 진행 (프리페치)** (`src/pdf_to_md/pipeline.py`)
-- [ ] **[속도-3] 초대형 PDF(1,000쪽+) 사전 분류 중 즉시 중단 반응성** (`src/pdf_to_md/input_router.py`)
+- [x] ⭐ **[속도-1] 임시 PNG 이중 저장·압축 제거로 대량 변환 시간 단축 (2,000장 기준 약 30분 절약)** *(완료 — `input_router.py` `render_pdf_page_image`, `pipeline.py`, `postprocess.py`)*
+- [x] **[속도-2] 다음 페이지 CPU 자르기와 현재 페이지 GPU 읽기 동시 진행 (프리페치)** *(완료 — `pipeline.py` `ThreadPoolExecutor(max_workers=1)`)*
+- [x] **[속도-3] 초대형 PDF(1,000쪽+) 사전 분류 중 즉시 중단 반응성** *(완료 — `input_router.py` `classify_pdf_pages`, `pipeline.py`)*
 
 ### 영역 5. 실전 문서 엣지 케이스 (Edge Cases) 체크포인트
 - [x] ⭐ **[엣지-1] 가로형 단면 문서(16:9 슬라이드·PPT) 반쪽 절단 오판 방지** *(완료 — `preprocess.py`, `gui.py`)*

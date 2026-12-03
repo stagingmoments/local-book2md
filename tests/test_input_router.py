@@ -187,3 +187,45 @@ def test_classify_pdf_force_ocr_watermark_and_password_error(monkeypatch, tmp_pa
     fp_rtl = compute_job_fingerprint(pdf_path, ConversionOptions(right_to_left=True))
     fp_force = compute_job_fingerprint(pdf_path, ConversionOptions(force_ocr=True))
     assert len({fp_default, fp_no_split, fp_rtl, fp_force}) == 4
+
+
+def test_docx_zip_bomb_defense_blocks_oversized_and_spoofed_entries(monkeypatch, tmp_path: Path):
+    import pytest
+
+    docx_path = tmp_path / "bomb.docx"
+    _write_sample_docx(docx_path)
+
+    # 1. Per-member XML cap
+    monkeypatch.setattr("pdf_to_md.input_router.MAX_DOCX_XML_BYTES", 200)
+    with pytest.raises(ValueError, match="안전 한도를 초과"):
+        parse_docx_xml(docx_path, tmp_path / "imgs")
+
+    # 2. Cumulative total uncompressed budget across rels + document.xml + embedded image
+    monkeypatch.setattr("pdf_to_md.input_router.MAX_DOCX_XML_BYTES", 50000)
+    monkeypatch.setattr("pdf_to_md.input_router.MAX_DOCX_IMAGE_BYTES", 50000)
+    monkeypatch.setattr("pdf_to_md.input_router.MAX_DOCX_TOTAL_BYTES", 2000)
+    with pytest.raises(ValueError, match="안전 한도를 초과"):
+        parse_docx_xml(docx_path, tmp_path / "imgs2")
+
+
+def test_classify_pdf_pages_cancel_event_and_in_memory_render(tmp_path: Path):
+    import threading
+    import pytest
+    from pdf_to_md.input_router import render_pdf_page_image
+
+    pdf_path = tmp_path / "mixed.pdf"
+    _write_minimal_mixed_pdf(pdf_path)
+
+    # render_pdf_page_image returns an RGB PIL image directly in memory
+    im = render_pdf_page_image(pdf_path, 1, target_height_px=1200)
+    try:
+        assert im.mode == "RGB"
+        assert im.height > 0
+    finally:
+        im.close()
+
+    # Cancel event triggers immediate InterruptedError mid-classification
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(InterruptedError):
+        classify_pdf_pages(pdf_path, cancel_event=cancel_ev)

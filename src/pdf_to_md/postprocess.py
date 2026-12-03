@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import html as html_lib
 import json
 import re
 from dataclasses import dataclass
@@ -100,16 +101,17 @@ class _SimpleHtmlTableParser(HTMLParser):
 
 def html_table_to_markdown(html: str) -> str:
     """Convert simple HTML tables to GFM pipe tables, keeping HTML <table> if cells are merged."""
+    safe_html = sanitize_html_outside_code(html)
     parser = _SimpleHtmlTableParser()
-    parser.feed(html)
+    parser.feed(safe_html)
     parser.close()
 
     if parser.has_merged_cells or not parser.rows:
-        return html.strip()
+        return safe_html.strip()
 
     col_count = max(len(r) for r in parser.rows)
     if col_count == 0:
-        return html.strip()
+        return safe_html.strip()
 
     norm_rows = [r + [""] * (col_count - len(r)) for r in parser.rows]
     out = [
@@ -118,7 +120,7 @@ def html_table_to_markdown(html: str) -> str:
     ]
     for row in norm_rows[1:]:
         out.append("| " + " | ".join(row) + " |")
-    return "\n".join(out)
+    return sanitize_html_outside_code("\n".join(out))
 
 
 def collapse_vlm_repetition(text: str, max_consecutive: int = 3) -> str:
@@ -202,6 +204,81 @@ def wrap_fenced_code(code: str, info: str = "") -> str:
     return f"{fence}{info}\n{code}\n{fence}"
 
 
+_DANGEROUS_HTML_TAGS = {"script", "iframe", "object", "embed", "applet", "base", "meta", "link", "form"}
+_URI_ATTR_NAMES = {"href", "src", "action", "formaction", "xlink:href", "poster", "data"}
+_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^<>]*)>")
+_HTML_ATTR_RE = re.compile(
+    r"""(\s+)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
+_DANGEROUS_URI_PREFIXES = ("javascript:", "vbscript:", "data:text/html")
+
+
+def _sanitize_html_segment(segment: str) -> str:
+    """Strip inline HTML event handlers, dangerous URIs, and active script/embed tags in a non-code segment."""
+
+    def _clean_tag(match: re.Match[str]) -> str:
+        slash, tag_name, attrs = match.group(1), match.group(2), match.group(3)
+        tag_low = tag_name.lower()
+        if tag_low in _DANGEROUS_HTML_TAGS:
+            return rf"\<{slash}{tag_name}{attrs}\>"
+        if not attrs:
+            return match.group(0)
+
+        parts: list[str] = []
+        pos = 0
+        for am in _HTML_ATTR_RE.finditer(attrs):
+            if am.start() > pos:
+                parts.append(attrs[pos : am.start()])
+            pos = am.end()
+
+            attr_name = am.group(2)
+            attr_low = attr_name.lower()
+            val = (
+                am.group(3)
+                if am.group(3) is not None
+                else (am.group(4) if am.group(4) is not None else (am.group(5) or ""))
+            )
+
+            # Drop all inline event handlers (onerror, onclick, onload, onmouseover, etc.)
+            if re.fullmatch(r"on[a-z0-9_]+", attr_low):
+                continue
+
+            if attr_low in _URI_ATTR_NAMES:
+                decoded = html_lib.unescape(val)
+                norm = re.sub(r"[\x00-\x20]+", "", decoded).lower()
+                if norm.startswith(_DANGEROUS_URI_PREFIXES):
+                    continue
+
+            if attr_low == "style":
+                decoded = html_lib.unescape(val)
+                if re.search(r"(?:expression\s*\(|javascript\s*:|vbscript\s*:)", decoded, re.IGNORECASE):
+                    continue
+
+            parts.append(am.group(0))
+
+        if pos < len(attrs):
+            parts.append(attrs[pos:])
+        return f"<{slash}{tag_name}{''.join(parts)}>"
+
+    return _HTML_TAG_RE.sub(_clean_tag, segment)
+
+
+def sanitize_html_outside_code(text: str) -> str:
+    """Sanitize HTML event attributes and dangerous tags outside fenced/inline code blocks."""
+    if not text or "<" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for m in _CODE_SPAN_RE.finditer(text):
+        if m.start() > pos:
+            out.append(_sanitize_html_segment(text[pos : m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        out.append(_sanitize_html_segment(text[pos:]))
+    return "".join(out)
+
+
 def escape_generics_outside_code(text: str) -> str:
     """Escape generic angle-bracket types outside fenced code blocks (3+ backticks) and inline code spans."""
     out: list[str] = []
@@ -251,18 +328,21 @@ def _crop_block_image(
 ) -> Path | None:
     if src_img is None or not bbox or len(bbox) != 4:
         return None
-    w_img, h_img = src_img.size
-    x1, y1, x2, y2 = [int(round(v)) for v in bbox]
-    x1 = max(0, min(w_img, x1))
-    y1 = max(0, min(h_img, y1))
-    x2 = max(0, min(w_img, x2))
-    y2 = max(0, min(h_img, y2))
-    if (x2 - x1) < min_image_px or (y2 - y1) < min_image_px:
+    try:
+        w_img, h_img = src_img.size
+        x1, y1, x2, y2 = [int(round(v)) for v in bbox]
+        x1 = max(0, min(w_img, x1))
+        y1 = max(0, min(h_img, y1))
+        x2 = max(0, min(w_img, x2))
+        y2 = max(0, min(h_img, y2))
+        if (x2 - x1) < min_image_px or (y2 - y1) < min_image_px:
+            return None
+        images_dir.mkdir(parents=True, exist_ok=True)
+        dst = images_dir / filename
+        src_img.crop((x1, y1, x2, y2)).convert("RGB").save(dst, format="JPEG", quality=92)
+        return dst
+    except (Image.DecompressionBombError, OSError):
         return None
-    images_dir.mkdir(parents=True, exist_ok=True)
-    dst = images_dir / filename
-    src_img.crop((x1, y1, x2, y2)).convert("RGB").save(dst, format="JPEG", quality=92)
-    return dst
 
 
 def blocks_to_page_result(
@@ -273,6 +353,7 @@ def blocks_to_page_result(
     image_prefix: str = "",
     min_image_px: int = 80,
     sub_page: str | None = None,
+    source_image: Image.Image | None = None,
 ) -> PageRenderResult:
     """Convert PaddleOCRVL parsing_res_list blocks into clean Markdown and extract book_page."""
     number_candidates: list[tuple[str, list[int | float] | None]] = []
@@ -280,11 +361,17 @@ def blocks_to_page_result(
     img_counter = 0
     safe_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
 
-    src_img: Image.Image | None = None
-    page_height: int | None = None
-    if source_image_path is not None and source_image_path.exists():
-        src_img = Image.open(source_image_path)
-        page_height = src_img.height
+    src_img: Image.Image | None = source_image
+    owns_src_img = False
+    page_height: int | None = src_img.height if src_img is not None else None
+    if src_img is None and source_image_path is not None and source_image_path.exists():
+        try:
+            src_img = Image.open(source_image_path)
+            owns_src_img = True
+            page_height = src_img.height
+        except (Image.DecompressionBombError, OSError):
+            src_img = None
+            page_height = None
 
     try:
         for blk in blocks:
@@ -340,10 +427,10 @@ def blocks_to_page_result(
                     cleaned = escape_generics_outside_code(collapse_vlm_repetition(content))
                     rendered_chunks.append(cleaned)
     finally:
-        if src_img is not None:
+        if owns_src_img and src_img is not None:
             src_img.close()
 
-    page_md = "\n\n".join(c for c in rendered_chunks if c.strip()).strip()
+    page_md = sanitize_html_outside_code("\n\n".join(c for c in rendered_chunks if c.strip()).strip())
     return PageRenderResult(
         pdf_page=pdf_page,
         book_page=_extract_book_page(number_candidates, page_height),
@@ -420,7 +507,7 @@ def clean_digital_pages(raw_pages: list[tuple[int, str]]) -> list[PageRenderResu
             PageRenderResult(
                 pdf_page=pno,
                 book_page=book_page,
-                markdown=escape_generics_outside_code(body),
+                markdown=sanitize_html_outside_code(escape_generics_outside_code(body)),
             )
         )
     return results
@@ -629,7 +716,55 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
         out_blocks.append(marker)
         out_blocks.extend(page_blocks)
 
-    return "\n\n".join(out_blocks).strip() + "\n"
+    return sanitize_html_outside_code("\n\n".join(out_blocks).strip() + "\n")
+
+
+_IMAGE_REF_RE = re.compile(r"(?:\./)?images/([^\s)\"'>]+)")
+
+
+def prune_unreferenced_images(
+    images_dir: Path,
+    markdown: str,
+    image_prefix: str = "",
+    out_dir: Path | None = None,
+    current_md_path: Path | None = None,
+) -> int:
+    """Delete stale extracted image files in images_dir not referenced by markdown or sibling .md files."""
+    if not images_dir.exists() or not images_dir.is_dir():
+        return 0
+
+    referenced: set[str] = set(_IMAGE_REF_RE.findall(markdown or ""))
+    if out_dir is not None and out_dir.exists():
+        cur_resolved = current_md_path.resolve() if current_md_path is not None else None
+        for md_file in out_dir.glob("*.md"):
+            try:
+                if cur_resolved is not None and md_file.resolve() == cur_resolved:
+                    continue
+                referenced.update(_IMAGE_REF_RE.findall(md_file.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                pass
+
+    base_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
+    prefix_pat = (
+        re.compile(rf"^{re.escape(base_prefix)}(?:(?:s\d+_)?p\d{{4}}_\d{{2}}|docx_(?:img_)?\d{{3}})\.[a-zA-Z0-9]+$")
+        if base_prefix
+        else None
+    )
+
+    removed = 0
+    for entry in list(images_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if entry.name in referenced:
+            continue
+        if prefix_pat is not None and not prefix_pat.match(entry.name):
+            continue
+        try:
+            entry.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def assemble_document(

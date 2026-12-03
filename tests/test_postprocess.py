@@ -213,3 +213,94 @@ def test_merge_pages_cross_page_prose_code_pipe_and_html_tables():
     )
     assert full_doc.startswith("---\n")
     assert r'title: "도메인 \"모델\" \\ 가이드"' in full_doc
+
+
+def test_sanitize_html_strips_event_handlers_and_preserves_code(tmp_path: Path):
+    from pdf_to_md.postprocess import sanitize_html_outside_code
+
+    raw = (
+        '<img src="x.png" onerror="alert(1)" alt="on error safe">\n'
+        '<a href="javascript:alert(2)" onclick=evil()>Click</a>\n'
+        '<script>alert(3)</script>\n'
+        'Inline code `<img src="x" onerror="alert(4)">` stays intact.\n'
+        "```html\n"
+        '<button onclick="doWork()">OK</button>\n'
+        "```\n"
+    )
+    cleaned = sanitize_html_outside_code(raw)
+    assert 'onerror="alert(1)"' not in cleaned
+    assert 'alt="on error safe"' in cleaned
+    assert "javascript:alert(2)" not in cleaned
+    assert "onclick=evil()" not in cleaned
+    assert r"\<script\>" in cleaned
+    assert '`<img src="x" onerror="alert(4)">`' in cleaned
+    assert '<button onclick="doWork()">OK</button>' in cleaned
+
+    # Merged-cell HTML table with event handler must also be sanitized
+    res = blocks_to_page_result(
+        blocks=[
+            {
+                "block_label": "table",
+                "block_content": '<table onload="evil()"><tr><td colspan="2" onclick=xss()>H</td></tr></table>',
+                "block_bbox": [0, 0, 10, 10],
+            }
+        ],
+        pdf_page=1,
+        source_image_path=None,
+        images_dir=tmp_path / "imgs",
+    )
+    assert "onload" not in res.markdown
+    assert "onclick" not in res.markdown
+    assert 'colspan="2"' in res.markdown
+
+
+def test_blocks_to_page_result_handles_decompression_bomb_safely(monkeypatch, tmp_path: Path):
+    src_img = tmp_path / "bomb.png"
+    Image.new("RGB", (400, 400), "white").save(src_img)
+
+    def raise_bomb(*a, **kw):
+        raise Image.DecompressionBombError("Image size exceeds limit")
+
+    monkeypatch.setattr("pdf_to_md.postprocess.Image.open", raise_bomb)
+    res = blocks_to_page_result(
+        blocks=[
+            {"block_label": "image", "block_content": "", "block_bbox": [10, 10, 200, 200]},
+            {"block_label": "text", "block_content": "Text preserved safely.", "block_bbox": [10, 210, 300, 260]},
+        ],
+        pdf_page=1,
+        source_image_path=src_img,
+        images_dir=tmp_path / "imgs",
+    )
+    assert "Text preserved safely." in res.markdown
+    assert "./images/" not in res.markdown
+
+
+def test_prune_unreferenced_images_respects_single_folder_siblings(tmp_path: Path):
+    from pdf_to_md.postprocess import prune_unreferenced_images
+
+    out_dir = tmp_path / "single"
+    imgs = out_dir / "images"
+    imgs.mkdir(parents=True)
+
+    keep_a = imgs / "bookA_s1_p0001_01.jpg"
+    stale_a = imgs / "bookA_s1_p0005_01.jpg"
+    other_b = imgs / "bookB_s1_p0005_01.jpg"
+    for p in (keep_a, stale_a, other_b):
+        p.write_bytes(b"jpg")
+
+    (out_dir / "bookB.md").write_text("![Image](./images/bookB_s1_p0005_01.jpg)\n", encoding="utf-8")
+    new_a_md = "![Image](./images/bookA_s1_p0001_01.jpg)\n"
+    md_a_path = out_dir / "bookA.md"
+    md_a_path.write_text(new_a_md, encoding="utf-8")
+
+    removed = prune_unreferenced_images(
+        imgs,
+        new_a_md,
+        image_prefix="bookA_",
+        out_dir=out_dir,
+        current_md_path=md_a_path,
+    )
+    assert removed == 1
+    assert keep_a.exists()
+    assert not stale_a.exists()
+    assert other_b.exists()

@@ -281,9 +281,12 @@ def test_single_instance_wakeup_screen_snap_and_idle_close_safety(qapp, monkeypa
     win.hide()
 
     test_pipe = f"pdf_to_md_test_pipe_{os.getpid()}"
+    from PySide6 import QtNetwork
+
     bridge = SingleInstanceBridge(server_name=test_pipe)
     bridge.show_requested.connect(win.restore_and_raise)
     assert bridge.start() is True
+    assert bridge._server.socketOptions() & QtNetwork.QLocalServer.SocketOption.UserAccessOption
 
     sample_pdf = tmp_path / "wakeup_book.pdf"
     sample_pdf.write_bytes(b"%PDF")

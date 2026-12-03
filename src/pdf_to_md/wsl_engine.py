@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import threading
 import time
@@ -89,14 +90,14 @@ class WslEngineManager:
         repo_script = APP_ROOT / "scripts" / "wsl" / "run_vllm_fg.sh"
         stop_script = APP_ROOT / "scripts" / "wsl" / "stop_vllm.sh"
         if repo_script.exists():
-            script_wsl = win_to_wsl_path(repo_script)
+            script_q = shlex.quote(win_to_wsl_path(repo_script))
             stop_sync = ""
             if stop_script.exists():
-                stop_wsl = win_to_wsl_path(stop_script)
-                stop_sync = f"tr -d '\\r' < '{stop_wsl}' > /root/book_ocr_workspace/stop_vllm.sh && chmod +x /root/book_ocr_workspace/stop_vllm.sh && "
+                stop_q = shlex.quote(win_to_wsl_path(stop_script))
+                stop_sync = f"tr -d '\\r' < {stop_q} > /root/book_ocr_workspace/stop_vllm.sh && chmod +x /root/book_ocr_workspace/stop_vllm.sh && "
             run_cmd = (
                 f"mkdir -p /root/book_ocr_workspace && {stop_sync}"
-                f"tr -d '\\r' < '{script_wsl}' > /root/book_ocr_workspace/run_vllm_fg.sh && "
+                f"tr -d '\\r' < {script_q} > /root/book_ocr_workspace/run_vllm_fg.sh && "
                 "chmod +x /root/book_ocr_workspace/run_vllm_fg.sh && "
                 "exec /root/book_ocr_workspace/run_vllm_fg.sh"
             )
