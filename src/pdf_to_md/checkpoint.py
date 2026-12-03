@@ -57,6 +57,9 @@ def compute_job_fingerprint(
         payload["force_ocr"] = True
     if options.right_to_left:
         payload["right_to_left"] = True
+    if options.ocr_backend != "local_wsl":
+        payload["ocr_backend"] = options.ocr_backend
+        payload["vision_api_model"] = options.vision_api_model
     raw = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
-from pdf_to_md.config import ConversionOptions, clamp_max_side, enforce_non_c_env
+from pdf_to_md.config import ConversionOptions, clamp_max_side, enforce_non_c_env, load_app_settings
 from pdf_to_md.doctor import SystemDoctor
 from pdf_to_md.pipeline import ConversionJobRunner
+from pdf_to_md.secret_store import unprotect_secret
 
 
 def parse_page_range(spec: str | None) -> tuple[int, int] | None:
@@ -36,6 +38,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-frontmatter", action="store_true", help="Disable YAML frontmatter")
     parser.add_argument("--output-dir", type=Path, default=None, help="Collect outputs into a single folder")
     parser.add_argument("--keep-engine", action="store_true", help="Keep WSL/vLLM running after completion")
+    parser.add_argument("--backend", choices=("local_wsl", "vision_api"), default=None, help="OCR backend mode")
+    parser.add_argument("--api-url", type=str, default=None, help="OpenAI-compatible Vision API base URL")
+    parser.add_argument("--api-model", type=str, default=None, help="Vision API model name")
+    parser.add_argument("--api-key", type=str, default=None, help="Vision API key (or set VISION_API_KEY env var)")
     args = parser.parse_args(argv)
 
     if args.doctor:
@@ -49,6 +55,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.inputs:
         parser.error("the following arguments are required: inputs (or use --doctor)")
 
+    settings = load_app_settings()
+    api_key = args.api_key or os.environ.get("VISION_API_KEY", "")
+    if not api_key and settings.vision_api_key_dpapi:
+        try:
+            api_key = unprotect_secret(settings.vision_api_key_dpapi)
+        except Exception:
+            api_key = ""
+
     opts = ConversionOptions(
         use_doc_unwarping=args.unwarp,
         auto_split_spreads=not args.no_split_spreads,
@@ -61,6 +75,10 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=args.output_dir,
         page_range=parse_page_range(args.page_range),
         auto_shutdown_engine=not args.keep_engine,
+        ocr_backend=args.backend or settings.ocr_backend,
+        vision_api_base_url=args.api_url or settings.vision_api_base_url,
+        vision_api_model=args.api_model or settings.vision_api_model,
+        vision_api_key=api_key,
     )
 
     def on_progress(event: str, payload: dict) -> None:

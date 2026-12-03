@@ -24,14 +24,19 @@ from pdf_to_md.config import (
     DEFAULT_TEMP_DIR,
     MAX_MAX_SIDE,
     MIN_MAX_SIDE,
+    AppSettings,
     ConversionOptions,
     clamp_max_side,
     enforce_non_c_env,
+    load_app_settings,
     resolve_resource_path,
+    save_app_settings,
 )
 from pdf_to_md.gpu_monitor import GpuMonitor, GpuStats
 from pdf_to_md.pipeline import ConversionJobRunner, JobSummary
 from pdf_to_md.preprocess import collect_image_folder
+from pdf_to_md.secret_store import protect_secret, unprotect_secret
+from pdf_to_md.vision_api_backend import VISION_API_PRESETS, check_vision_api_connection
 from pdf_to_md.wsl_engine import WslEngineManager
 
 SUPPORTED_FILE_EXTS = {".pdf", ".docx"}
@@ -343,6 +348,143 @@ class ConversionWorker(QtCore.QThread):
             self.failed_batch.emit(f"{type(exc).__name__}: {exc}")
 
 
+class EngineSettingsDialog(QtWidgets.QDialog):
+    """Dialog for switching between local WSL2 GPU engine and OpenAI-compatible Vision API."""
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        settings_path: Path | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._settings = settings
+        self._settings_path = settings_path
+        self._saved_key_dpapi = settings.vision_api_key_dpapi
+        self.setWindowTitle("OCR 엔진 · Vision API 설정")
+        self.setMinimumWidth(780)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(16)
+
+        mode_group = QtWidgets.QGroupBox("스캔 OCR 엔진 선택")
+        mode_lay = QtWidgets.QVBoxLayout(mode_group)
+        self.radio_local = QtWidgets.QRadioButton("로컬 GPU 엔진 (WSL2 + vLLM · NVIDIA 8GB+ · 무제한 무료)")
+        self.radio_api = QtWidgets.QRadioButton("Vision API 모드 (Ollama · LM Studio · OpenAI · Gemini)")
+        if self._settings.ocr_backend == "vision_api":
+            self.radio_api.setChecked(True)
+        else:
+            self.radio_local.setChecked(True)
+        mode_lay.addWidget(self.radio_local)
+        mode_lay.addWidget(self.radio_api)
+        layout.addWidget(mode_group)
+
+        self.api_group = QtWidgets.QGroupBox("Vision API 연결 설정 (OpenAI 호환 규격)")
+        api_lay = QtWidgets.QVBoxLayout(self.api_group)
+
+        preset_row = QtWidgets.QHBoxLayout()
+        preset_row.addWidget(QtWidgets.QLabel("프리셋:"))
+        for key, (label, url, model) in VISION_API_PRESETS.items():
+            btn = QtWidgets.QPushButton(label.split(" ")[0])
+            btn.setToolTip(f"{label} ({url})")
+            btn.clicked.connect(lambda _=False, u=url, m=model: self._apply_preset(u, m))
+            preset_row.addWidget(btn)
+        preset_row.addStretch(1)
+        api_lay.addLayout(preset_row)
+
+        form = QtWidgets.QFormLayout()
+        self.edit_api_url = QtWidgets.QLineEdit(self._settings.vision_api_base_url)
+        self.edit_api_model = QtWidgets.QLineEdit(self._settings.vision_api_model)
+        self.edit_api_key = QtWidgets.QLineEdit()
+        self.edit_api_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        if self._saved_key_dpapi:
+            self.edit_api_key.setPlaceholderText("Windows 계정 암호화 키 저장됨 (변경 시에만 입력)")
+        else:
+            self.edit_api_key.setPlaceholderText("로컬 Ollama/LM Studio는 비워 두셔도 됩니다")
+        self.chk_clear_key = QtWidgets.QCheckBox("저장된 API 키 삭제")
+        self.chk_clear_key.setEnabled(bool(self._saved_key_dpapi))
+
+        form.addRow("API 주소 (Base URL):", self.edit_api_url)
+        form.addRow("모델명:", self.edit_api_model)
+        form.addRow("API 키:", self.edit_api_key)
+        form.addRow("", self.chk_clear_key)
+        api_lay.addLayout(form)
+
+        test_row = QtWidgets.QHBoxLayout()
+        self.btn_test_api = QtWidgets.QPushButton("연결 테스트")
+        self.btn_test_api.clicked.connect(self._on_test_connection)
+        self.lbl_test_status = QtWidgets.QLabel("")
+        self.lbl_test_status.setWordWrap(True)
+        test_row.addWidget(self.btn_test_api)
+        test_row.addWidget(self.lbl_test_status, 1)
+        api_lay.addLayout(test_row)
+
+        hint = QtWidgets.QLabel(
+            "※ Vision API 키는 현재 Windows 계정 전용 암호화(DPAPI)로 안전하게 저장됩니다.\n"
+            "※ Vision API 모드에서는 좌표 환각 없이 본문·표·코드·쪽수 마크다운 변환에 집중합니다."
+        )
+        hint.setObjectName("HintLabel")
+        api_lay.addWidget(hint)
+        layout.addWidget(self.api_group)
+
+        self.radio_api.toggled.connect(self.api_group.setEnabled)
+        self.api_group.setEnabled(self.radio_api.isChecked())
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QtWidgets.QPushButton("취소")
+        btn_save = QtWidgets.QPushButton("저장")
+        btn_save.setObjectName("PrimaryButton")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save.clicked.connect(self._on_save)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        layout.addLayout(btn_row)
+
+    def _apply_preset(self, url: str, model: str) -> None:
+        self.edit_api_url.setText(url)
+        self.edit_api_model.setText(model)
+
+    def _resolve_current_key_for_test(self) -> str:
+        typed = self.edit_api_key.text().strip()
+        if typed:
+            return typed
+        if self.chk_clear_key.isChecked() or not self._saved_key_dpapi:
+            return ""
+        try:
+            return unprotect_secret(self._saved_key_dpapi)
+        except Exception:
+            return ""
+
+    def _on_test_connection(self) -> None:
+        ok, msg = check_vision_api_connection(
+            self.edit_api_url.text().strip(),
+            self.edit_api_model.text().strip(),
+            api_key=self._resolve_current_key_for_test(),
+        )
+        prefix = "성공 — " if ok else "실패 — "
+        self.lbl_test_status.setText(prefix + msg)
+
+    def _on_save(self) -> None:
+        self._settings.ocr_backend = "vision_api" if self.radio_api.isChecked() else "local_wsl"
+        self._settings.vision_api_base_url = self.edit_api_url.text().strip() or "http://127.0.0.1:11434/v1"
+        self._settings.vision_api_model = self.edit_api_model.text().strip() or "qwen2.5vl:7b"
+
+        typed_key = self.edit_api_key.text().strip()
+        if self.chk_clear_key.isChecked():
+            self._settings.vision_api_key_dpapi = ""
+        elif typed_key:
+            self._settings.vision_api_key_dpapi = protect_secret(typed_key)
+
+        save_app_settings(self._settings, settings_path=self._settings_path)
+        self.accept()
+
+    def updated_settings(self) -> AppSettings:
+        return self._settings
+
+
 class MainWindow(QtWidgets.QMainWindow):
     """Desktop GUI for local PDF, scanned book, image folder, and DOCX to Markdown conversion."""
 
@@ -359,6 +501,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self._engine_shutdown_fn = engine_shutdown_fn
         self._runner_factory = runner_factory
+        self._app_settings = load_app_settings()
         self._gpu_monitor = gpu_monitor if gpu_monitor is not None else GpuMonitor(allow_cli_fallback=False)
         self._confirm_on_close = confirm_on_close
         self._force_closing = False
@@ -545,10 +688,15 @@ class MainWindow(QtWidgets.QMainWindow):
         title_box.addWidget(subtitle_lbl)
         header_row.addLayout(title_box, 1)
 
+        self.btn_engine_settings = QtWidgets.QPushButton("엔진 · API 설정")
+        self.btn_engine_settings.clicked.connect(self._on_open_engine_settings)
+        header_row.addWidget(self.btn_engine_settings, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
         self.lbl_engine_badge = QtWidgets.QLabel("엔진 대기 중 (VRAM 점유 0%)")
         self.lbl_engine_badge.setObjectName("BadgeIdle")
         header_row.addWidget(self.lbl_engine_badge, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header_row)
+        self._refresh_idle_badge()
 
         # 1. Queue Section
         queue_group = QtWidgets.QGroupBox("1. 변환 대기열 (파일이나 폴더를 아래로 끌어다 놓으세요)")
@@ -957,6 +1105,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._item_map.clear()
         self._sync_action_buttons()
 
+    def _refresh_idle_badge(self) -> None:
+        if self._app_settings.ocr_backend == "vision_api":
+            self.lbl_engine_badge.setText(f"Vision API ({self._app_settings.vision_api_model})")
+        else:
+            self.lbl_engine_badge.setText("엔진 대기 중 (VRAM 점유 0%)")
+
+    def _on_open_engine_settings(self) -> None:
+        dlg = EngineSettingsDialog(self._app_settings, parent=self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._app_settings = dlg.updated_settings()
+            self._refresh_idle_badge()
+
     def build_options(self) -> ConversionOptions:
         page_range: tuple[int, int] | None = None
         if self.chk_test_range.isChecked():
@@ -966,6 +1126,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         single_mode = self.radio_single_folder.isChecked()
         out_dir = Path(self.edit_output_dir.text().strip()) if single_mode and self.edit_output_dir.text().strip() else None
+
+        api_key = ""
+        if self._app_settings.ocr_backend == "vision_api" and self._app_settings.vision_api_key_dpapi:
+            try:
+                api_key = unprotect_secret(self._app_settings.vision_api_key_dpapi)
+            except Exception:
+                api_key = ""
 
         return ConversionOptions(
             use_doc_unwarping=self.chk_unwarp.isChecked(),
@@ -978,6 +1145,10 @@ class MainWindow(QtWidgets.QMainWindow):
             output_dir_mode="single_folder" if single_mode else "beside_source",
             output_dir=out_dir,
             page_range=page_range,
+            ocr_backend=self._app_settings.ocr_backend,
+            vision_api_base_url=self._app_settings.vision_api_base_url,
+            vision_api_model=self._app_settings.vision_api_model,
+            vision_api_key=api_key,
             auto_shutdown_engine=self.chk_auto_shutdown.isChecked(),
         )
 
@@ -990,6 +1161,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_add_folder.setEnabled(not running)
         self.btn_remove.setEnabled(not running and has_items)
         self.btn_clear.setEnabled(not running and has_items)
+        self.btn_engine_settings.setEnabled(not running)
         self.btn_open_result.setEnabled(self._last_output_dir is not None and self._last_output_dir.exists())
         self.btn_clear_cache.setEnabled((not running) and self._last_cache_bytes > 0)
 
@@ -1201,7 +1373,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if s.output_md is not None and s.output_md.exists():
                 self._last_output_dir = s.output_md.parent
                 break
-        if self.chk_auto_shutdown.isChecked():
+        if self._app_settings.ocr_backend == "vision_api":
+            self._refresh_idle_badge()
+        elif self.chk_auto_shutdown.isChecked():
             self.lbl_engine_badge.setText("엔진 대기 중 (VRAM 점유 0%)")
         else:
             self.lbl_engine_badge.setText("엔진 유지됨 (설정됨)")

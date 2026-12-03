@@ -296,6 +296,9 @@ class ConversionOptions:
     ocr_backend: OcrBackendKind = field(default_factory=lambda: load_app_settings().ocr_backend)
     vllm_url: str = field(default_factory=lambda: load_app_settings().vllm_url)
     vllm_model: str = field(default_factory=lambda: load_app_settings().vllm_model)
+    vision_api_base_url: str = field(default_factory=lambda: load_app_settings().vision_api_base_url)
+    vision_api_model: str = field(default_factory=lambda: load_app_settings().vision_api_model)
+    vision_api_key: str = ""
     wsl_distro: str = field(default_factory=lambda: load_app_settings().wsl_distro)
     models_dir: Path = field(default_factory=lambda: load_app_settings().effective_models_dir(APP_ROOT))
     cache_dir: Path = field(default_factory=lambda: load_app_settings().effective_cache_dir(APP_ROOT))

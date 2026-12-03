@@ -43,6 +43,7 @@ from pdf_to_md.postprocess import (
 )
 from pdf_to_md.power_guard import SystemSleepGuard
 from pdf_to_md.preprocess import preprocess_page_image
+from pdf_to_md.vision_api_backend import OpenAiCompatibleVisionBackend
 from pdf_to_md.wsl_engine import WslEngineManager
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
@@ -646,6 +647,20 @@ class ConversionJobRunner:
             nonlocal engine_mgr, shared_backend, owns_backend, used_real_engine
             if shared_backend is not None:
                 return shared_backend
+            if opts.ocr_backend == "vision_api":
+                shared_backend = OpenAiCompatibleVisionBackend(
+                    base_url=opts.vision_api_base_url,
+                    model=opts.vision_api_model,
+                    api_key=opts.vision_api_key,
+                    timeout_s=opts.page_timeout_s,
+                )
+                self._emit(
+                    progress_cb,
+                    "status_update",
+                    phase="engine_ready",
+                    message=f"Vision API 연결 준비 완료 ({opts.vision_api_model})",
+                )
+                return shared_backend
             engine_mgr = engine_mgr or WslEngineManager(opts)
             used_real_engine = True
 
@@ -676,7 +691,7 @@ class ConversionJobRunner:
 
         def recover_gpu_backend() -> OcrBackend | None:
             nonlocal engine_mgr, shared_backend, owns_backend
-            if engine_mgr is None:
+            if opts.ocr_backend == "vision_api" or engine_mgr is None:
                 return None
             if engine_mgr.is_vllm_ready(timeout_s=2.0):
                 return None
