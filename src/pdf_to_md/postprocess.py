@@ -319,6 +319,61 @@ def _extract_book_page(
     return None
 
 
+def _is_valid_crop_box(
+    src_img: Image.Image | None,
+    bbox: list[int | float] | None,
+    min_image_px: int,
+) -> bool:
+    if src_img is None or not bbox or len(bbox) != 4:
+        return False
+    try:
+        w_img, h_img = src_img.size
+        x1, y1, x2, y2 = [int(round(v)) for v in bbox]
+        x1 = max(0, min(w_img, x1))
+        y1 = max(0, min(h_img, y1))
+        x2 = max(0, min(w_img, x2))
+        y2 = max(0, min(h_img, y2))
+        return (x2 - x1) >= min_image_px and (y2 - y1) >= min_image_px
+    except Exception:
+        return False
+
+
+def _build_cropped_image_filename(
+    safe_prefix: str,
+    pdf_page: int,
+    book_page: str | None,
+    sub_page: str | None,
+    img_index: int,
+    total_valid_images: int,
+    used_names: set[str] | None = None,
+) -> str:
+    """Build p{pdf_page:04d}[_b{book_page:04d}][_{sub_page}][_{img_index:02d}].jpg filename."""
+    parts = [f"p{pdf_page:04d}"]
+    if book_page and book_page.isdigit():
+        parts.append(f"b{int(book_page):04d}")
+    elif sub_page:
+        parts.append(sub_page)
+
+    def _make(p: list[str]) -> str:
+        stem = "_".join(p)
+        if total_valid_images > 1:
+            stem = f"{stem}_{img_index:02d}"
+        return f"{safe_prefix}{stem}.jpg"
+
+    fname = _make(parts)
+    if used_names is not None and fname in used_names:
+        if sub_page and sub_page not in parts:
+            parts.append(sub_page)
+            fname = _make(parts)
+        extra = 2
+        while fname in used_names:
+            fname = _make(parts + [str(extra)])
+            extra += 1
+    if used_names is not None:
+        used_names.add(fname)
+    return fname
+
+
 def _crop_block_image(
     src_img: Image.Image | None,
     bbox: list[int | float] | None,
@@ -354,6 +409,7 @@ def blocks_to_page_result(
     min_image_px: int = 80,
     sub_page: str | None = None,
     source_image: Image.Image | None = None,
+    used_image_names: set[str] | None = None,
 ) -> PageRenderResult:
     """Convert PaddleOCRVL parsing_res_list blocks into clean Markdown and extract book_page."""
     number_candidates: list[tuple[str, list[int | float] | None]] = []
@@ -374,16 +430,26 @@ def blocks_to_page_result(
             page_height = None
 
     try:
+        # First pass: collect page number candidates and count valid croppable images up front
+        total_valid_images = 0
+        for blk in blocks:
+            label = str(blk.get("block_label", "text")).strip()
+            if label == "number":
+                content = str(blk.get("block_content", "") or "").strip()
+                if content:
+                    number_candidates.append((content, blk.get("block_bbox")))
+            elif label in ("image", "chart"):
+                if _is_valid_crop_box(src_img, blk.get("block_bbox"), min_image_px):
+                    total_valid_images += 1
+
+        book_page = _extract_book_page(number_candidates, page_height)
+
         for blk in blocks:
             label = str(blk.get("block_label", "text")).strip()
             content = str(blk.get("block_content", "") or "").strip()
             bbox = blk.get("block_bbox")
 
-            if label == "number":
-                if content:
-                    number_candidates.append((content, bbox))
-                continue
-            if label in IGNORED_LABELS:
+            if label == "number" or label in IGNORED_LABELS:
                 continue
 
             if label == "doc_title":
@@ -404,8 +470,18 @@ def blocks_to_page_result(
                 if content:
                     rendered_chunks.append(html_table_to_markdown(content))
             elif label in ("image", "chart"):
+                if not _is_valid_crop_box(src_img, bbox, min_image_px):
+                    continue
                 img_counter += 1
-                fname = f"{safe_prefix}p{pdf_page:04d}_{img_counter:02d}.jpg"
+                fname = _build_cropped_image_filename(
+                    safe_prefix=safe_prefix,
+                    pdf_page=pdf_page,
+                    book_page=book_page,
+                    sub_page=sub_page,
+                    img_index=img_counter,
+                    total_valid_images=total_valid_images,
+                    used_names=used_image_names,
+                )
                 saved = _crop_block_image(
                     src_img,
                     bbox,
@@ -433,7 +509,7 @@ def blocks_to_page_result(
     page_md = sanitize_html_outside_code("\n\n".join(c for c in rendered_chunks if c.strip()).strip())
     return PageRenderResult(
         pdf_page=pdf_page,
-        book_page=_extract_book_page(number_candidates, page_height),
+        book_page=book_page,
         markdown=page_md,
         sub_page=sub_page,
     )
@@ -631,12 +707,27 @@ def _merge_html_tables(prev_table: str, next_table: str) -> str:
     return f"{prev_body}\n{next_inner}\n{closing}"
 
 
+def _is_image_block(block: str) -> bool:
+    return re.fullmatch(r"!\[[^\]]*\]\([^)]+\)", block.strip()) is not None
+
+
+def _short_page_label(page: PageRenderResult | None) -> str:
+    if page is None:
+        return "이전 페이지"
+    if page.book_page:
+        return f"{page.book_page}쪽"
+    if page.sub_page:
+        return f"PDF {page.pdf_page}쪽({page.sub_page})"
+    return f"PDF {page.pdf_page}쪽"
+
+
 def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = False) -> str:
     """Merge per-page markdown results with page markers and cross-page paragraph/code/table joining."""
     if not pages:
         return ""
 
     out_blocks: list[str] = []
+    prev_content_page: PageRenderResult | None = None
 
     for idx, page in enumerate(pages):
         marker = _format_page_marker(page)
@@ -651,6 +742,8 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
         if idx == 0:
             out_blocks.append(marker)
             out_blocks.extend(page_blocks)
+            if page_blocks:
+                prev_content_page = page
             continue
 
         if not page_blocks:
@@ -673,6 +766,7 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
                 out_blocks.append("---")
             out_blocks.append(marker)
             out_blocks.extend(page_blocks[1:])
+            prev_content_page = page
             continue
 
         # 2. Cross-page pipe table merge (handles both repeated headers and headerless continuations)
@@ -691,6 +785,7 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
                 out_blocks.append("---")
             out_blocks.append(marker)
             out_blocks.extend(page_blocks[1:])
+            prev_content_page = page
             continue
 
         # 3. Cross-page HTML <table> merge
@@ -700,6 +795,7 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
                 out_blocks.append("---")
             out_blocks.append(marker)
             out_blocks.extend(page_blocks[1:])
+            prev_content_page = page
             continue
 
         # 4. Cross-page unfinished paragraph merge
@@ -708,6 +804,20 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
             if include_page_dividers and len(page_blocks) > 1:
                 out_blocks.append("---")
             out_blocks.extend(page_blocks[1:])
+            prev_content_page = page
+            continue
+
+        # 5. Cross-page adjacent images: preserve originals and insert continuation notice
+        if _is_image_block(prev_block) and _is_image_block(first_block):
+            if include_page_dividers:
+                out_blocks.append("---")
+            out_blocks.append(marker)
+            out_blocks.append(
+                f"> ⚠️ **[연속 이미지 안내]** {_short_page_label(prev_content_page)} 끝 이미지와 "
+                f"{_short_page_label(page)} 시작 이미지는 하나의 표·도표가 두 페이지에 이어져 인쇄되었을 가능성이 있습니다."
+            )
+            out_blocks.extend(page_blocks)
+            prev_content_page = page
             continue
 
         # Default page boundary
@@ -715,6 +825,7 @@ def merge_pages(pages: list[PageRenderResult], include_page_dividers: bool = Fal
             out_blocks.append("---")
         out_blocks.append(marker)
         out_blocks.extend(page_blocks)
+        prev_content_page = page
 
     return sanitize_html_outside_code("\n\n".join(out_blocks).strip() + "\n")
 
@@ -746,7 +857,9 @@ def prune_unreferenced_images(
 
     base_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
     prefix_pat = (
-        re.compile(rf"^{re.escape(base_prefix)}(?:(?:s\d+_)?p\d{{4}}_\d{{2}}|docx_(?:img_)?\d{{3}})\.[a-zA-Z0-9]+$")
+        re.compile(
+            rf"^{re.escape(base_prefix)}(?:(?:s\d+_)?p\d{{4}}(?:_b\d+)?(?:_[LR])?(?:_\d{{2}})?|docx_(?:img_)?\d{{3}})\.[a-zA-Z0-9]+$"
+        )
         if base_prefix
         else None
     )

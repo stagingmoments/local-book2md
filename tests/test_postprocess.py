@@ -304,3 +304,121 @@ def test_prune_unreferenced_images_respects_single_folder_siblings(tmp_path: Pat
     assert keep_a.exists()
     assert not stale_a.exists()
     assert other_b.exists()
+
+
+def test_image_naming_pdf_and_book_page_omits_01_for_single_and_handles_spreads(tmp_path: Path):
+    src_img = tmp_path / "page.png"
+    Image.new("RGB", (1500, 2200), "white").save(src_img)
+    imgs_dir = tmp_path / "images"
+
+    # 1. Single valid image (tiny 40x40 skipped) + book_page 94 -> p0067_b0094.jpg (no _01, no s1_)
+    res_single = blocks_to_page_result(
+        blocks=[
+            {"block_label": "image", "block_content": "", "block_bbox": [10, 10, 50, 50]},
+            {"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]},
+            {"block_label": "number", "block_content": "94", "block_bbox": [50, 2050, 120, 2120]},
+        ],
+        pdf_page=67,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        min_image_px=80,
+    )
+    assert "./images/p0067_b0094.jpg" in res_single.markdown
+    assert (imgs_dir / "p0067_b0094.jpg").exists()
+
+    # 2. Two valid images + book_page 95 -> p0068_b0095_01.jpg & p0068_b0095_02.jpg
+    res_multi = blocks_to_page_result(
+        blocks=[
+            {"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 600]},
+            {"block_label": "chart", "block_content": "", "block_bbox": [100, 800, 700, 1200]},
+            {"block_label": "number", "block_content": "95", "block_bbox": [50, 2050, 120, 2120]},
+        ],
+        pdf_page=68,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        min_image_px=80,
+    )
+    assert "./images/p0068_b0095_01.jpg" in res_multi.markdown
+    assert "./images/p0068_b0095_02.jpg" in res_multi.markdown
+
+    # 3. Cover page (no book_page), single image -> p0001.jpg
+    res_cover = blocks_to_page_result(
+        blocks=[{"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]}],
+        pdf_page=1,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        min_image_px=80,
+    )
+    assert "./images/p0001.jpg" in res_cover.markdown
+
+    # 4. Spread halves without book_page -> p0004_L.jpg & p0004_R.jpg; duplicate book_page collision safe
+    used: set[str] = set()
+    res_l = blocks_to_page_result(
+        blocks=[{"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]}],
+        pdf_page=4,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        sub_page="L",
+        used_image_names=used,
+    )
+    res_r = blocks_to_page_result(
+        blocks=[{"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]}],
+        pdf_page=4,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        sub_page="R",
+        used_image_names=used,
+    )
+    assert "./images/p0004_L.jpg" in res_l.markdown
+    assert "./images/p0004_R.jpg" in res_r.markdown
+
+    used_dup: set[str] = set()
+    dup_l = blocks_to_page_result(
+        blocks=[
+            {"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]},
+            {"block_label": "number", "block_content": "50", "block_bbox": [50, 2050, 120, 2120]},
+        ],
+        pdf_page=20,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        sub_page="L",
+        used_image_names=used_dup,
+    )
+    dup_r = blocks_to_page_result(
+        blocks=[
+            {"block_label": "image", "block_content": "", "block_bbox": [100, 200, 700, 700]},
+            {"block_label": "number", "block_content": "50", "block_bbox": [50, 2050, 120, 2120]},
+        ],
+        pdf_page=20,
+        source_image_path=src_img,
+        images_dir=imgs_dir,
+        sub_page="R",
+        used_image_names=used_dup,
+    )
+    assert "./images/p0020_b0050.jpg" in dup_l.markdown
+    assert "./images/p0020_b0050_R.jpg" in dup_r.markdown
+
+
+def test_merge_pages_inserts_continuation_notice_for_adjacent_cross_page_images():
+    p1 = PageRenderResult(
+        pdf_page=67,
+        book_page="94",
+        markdown="본문 설명입니다.\n\n![Image](./images/p0067_b0094.jpg)",
+    )
+    p2 = PageRenderResult(
+        pdf_page=68,
+        book_page="95",
+        markdown="![Image](./images/p0068_b0095.jpg)\n\n다음 설명입니다.",
+    )
+    p3 = PageRenderResult(
+        pdf_page=69,
+        book_page="96",
+        markdown="![Image](./images/p0069_b0096.jpg)",
+    )
+    merged = merge_pages([p1, p2, p3], include_page_dividers=False)
+    assert "[연속 이미지 안내]" in merged
+    assert "94쪽 끝 이미지와 95쪽 시작 이미지" in merged
+    # Between p2 (ends with text) and p3 (starts with image), NO second notice should appear
+    assert merged.count("[연속 이미지 안내]") == 1
+    assert "![Image](./images/p0067_b0094.jpg)" in merged
+    assert "![Image](./images/p0068_b0095.jpg)" in merged

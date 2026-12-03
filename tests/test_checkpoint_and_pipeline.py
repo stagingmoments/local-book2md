@@ -386,8 +386,7 @@ def test_pipeline_prunes_stale_images_when_page_range_shrinks(tmp_path: Path):
     opts_small = ConversionOptions(page_range=(1, 1), cache_dir=cache_root, temp_dir=temp_root)
     runner.convert_file(img_dir, opts_small)
     remaining = [p.name for p in imgs_dir.iterdir()]
-    assert len(remaining) == 1
-    assert "p0001" in remaining[0]
+    assert remaining == ["p0001.jpg"]
 
 
 def test_pipeline_no_raw_png_saves_and_prefetch_runs_concurrently(monkeypatch, tmp_path: Path):

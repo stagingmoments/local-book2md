@@ -219,23 +219,23 @@ class ConversionJobRunner:
             return [PageRenderResult(pdf_page=page_number, book_page=None, markdown="")]
 
         sub_results: list[PageRenderResult] = []
-        base_prefix = f"{safe_asset_prefix(image_prefix)}_" if image_prefix else ""
-        for sub_idx, (side_tag, pre_path, half_img) in enumerate(prepared.halves, start=1):
+        used_image_names: set[str] = set()
+        for side_tag, pre_path, half_img in prepared.halves:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("OCR cancelled by user")
 
             ocr_resp = _call_backend_process_page(backend, pre_path, page_number, options, cancel_event)
             blocks = ocr_resp.get("blocks", [])
-            sub_prefix = f"{base_prefix}s{sub_idx}"
             sub_res = blocks_to_page_result(
                 blocks=blocks,
                 pdf_page=page_number,
                 source_image_path=pre_path,
                 images_dir=images_dir,
-                image_prefix=sub_prefix,
+                image_prefix=image_prefix,
                 min_image_px=options.min_image_px,
                 sub_page=side_tag,
                 source_image=half_img,
+                used_image_names=used_image_names,
             )
             sub_results.append(sub_res)
 
