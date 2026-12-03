@@ -32,6 +32,8 @@ from pdf_to_md.config import (
     resolve_resource_path,
     save_app_settings,
 )
+from pdf_to_md.doctor import DoctorReport, SystemDoctor
+from pdf_to_md.engine_installer import InstallResult, LocalEngineInstaller, WSL_ENABLE_COMMAND
 from pdf_to_md.gpu_monitor import GpuMonitor, GpuStats
 from pdf_to_md.pipeline import ConversionJobRunner, JobSummary
 from pdf_to_md.preprocess import collect_image_folder
@@ -348,26 +350,121 @@ class ConversionWorker(QtCore.QThread):
             self.failed_batch.emit(f"{type(exc).__name__}: {exc}")
 
 
+class EngineInstallWorker(QtCore.QThread):
+    """Runs LocalEngineInstaller in a background thread with live progress and cancellation."""
+
+    progress = QtCore.Signal(int, str, str)
+    finished_install = QtCore.Signal(object)
+
+    def __init__(
+        self,
+        installer: LocalEngineInstaller,
+        cancel_event: threading.Event,
+        force: bool = False,
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._installer = installer
+        self._cancel_event = cancel_event
+        self._force = force
+
+    def run(self) -> None:
+        res = self._installer.install(
+            progress_cb=lambda pct, stage, msg: self.progress.emit(pct, stage, msg),
+            cancel_event=self._cancel_event,
+            force=self._force,
+        )
+        self.finished_install.emit(res)
+
+
 class EngineSettingsDialog(QtWidgets.QDialog):
-    """Dialog for switching between local WSL2 GPU engine and OpenAI-compatible Vision API."""
+    """2-tab dialog for hardware diagnostics / 1-click WSL engine installer and Vision API settings."""
 
     def __init__(
         self,
         settings: AppSettings,
         settings_path: Path | None = None,
+        doctor: SystemDoctor | None = None,
+        installer: LocalEngineInstaller | None = None,
+        initial_tab: int = 0,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._settings_path = settings_path
+        self._doctor = doctor or SystemDoctor(settings=settings)
+        self._installer = installer or LocalEngineInstaller(settings=settings, doctor=self._doctor)
+        self._install_worker: EngineInstallWorker | None = None
+        self._install_cancel = threading.Event()
+        self._last_report: DoctorReport | None = None
         self._saved_key_dpapi = settings.vision_api_key_dpapi
-        self.setWindowTitle("OCR 엔진 · Vision API 설정")
-        self.setMinimumWidth(780)
+        self.setWindowTitle("환경 진단 · OCR 엔진 설정")
+        self.setMinimumWidth(840)
         self._build_ui()
+        self.tabs.setCurrentIndex(initial_tab)
+        self.refresh_diagnostics(probe_wsl_internals=False)
 
     def _build_ui(self) -> None:
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(16)
+
+        self.tabs = QtWidgets.QTabWidget()
+        layout.addWidget(self.tabs, 1)
+
+        # --- Tab 1: Diagnostics & 1-Click Local Engine Installer ---
+        diag_tab = QtWidgets.QWidget()
+        diag_lay = QtWidgets.QVBoxLayout(diag_tab)
+        diag_lay.setSpacing(12)
+
+        self.diag_box = QtWidgets.QPlainTextEdit()
+        self.diag_box.setReadOnly(True)
+        self.diag_box.setMinimumHeight(210)
+        diag_lay.addWidget(self.diag_box)
+
+        self.wsl_help_row = QtWidgets.QWidget()
+        wsl_help_lay = QtWidgets.QHBoxLayout(self.wsl_help_row)
+        wsl_help_lay.setContentsMargins(0, 0, 0, 0)
+        self.lbl_wsl_cmd = QtWidgets.QLabel(f"WSL2 활성화 명령어 (관리자 PowerShell): {WSL_ENABLE_COMMAND}")
+        self.btn_copy_wsl_cmd = QtWidgets.QPushButton("명령어 복사")
+        self.btn_copy_wsl_cmd.clicked.connect(self._on_copy_wsl_cmd)
+        wsl_help_lay.addWidget(self.lbl_wsl_cmd, 1)
+        wsl_help_lay.addWidget(self.btn_copy_wsl_cmd)
+        self.wsl_help_row.setVisible(False)
+        diag_lay.addWidget(self.wsl_help_row)
+
+        self.bar_install = QtWidgets.QProgressBar()
+        self.bar_install.setRange(0, 100)
+        self.bar_install.setValue(0)
+        self.bar_install.setVisible(False)
+        diag_lay.addWidget(self.bar_install)
+
+        self.install_log = QtWidgets.QPlainTextEdit()
+        self.install_log.setReadOnly(True)
+        self.install_log.setMaximumHeight(160)
+        self.install_log.setVisible(False)
+        diag_lay.addWidget(self.install_log)
+
+        diag_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_recheck = QtWidgets.QPushButton("정밀 환경 진단")
+        self.btn_recheck.clicked.connect(lambda: self.refresh_diagnostics(probe_wsl_internals=True))
+        self.btn_install_engine = QtWidgets.QPushButton("원클릭 AI 엔진 자동 설치")
+        self.btn_install_engine.setObjectName("PrimaryButton")
+        self.btn_install_engine.clicked.connect(self._on_start_install)
+        self.btn_cancel_install = QtWidgets.QPushButton("설치 중단")
+        self.btn_cancel_install.setVisible(False)
+        self.btn_cancel_install.clicked.connect(self._on_cancel_install)
+        diag_btn_row.addWidget(self.btn_recheck)
+        diag_btn_row.addStretch(1)
+        diag_btn_row.addWidget(self.btn_cancel_install)
+        diag_btn_row.addWidget(self.btn_install_engine)
+        diag_lay.addLayout(diag_btn_row)
+
+        self.tabs.addTab(diag_tab, "1. 환경 진단 · 원클릭 엔진 설치")
+
+        # --- Tab 2: OCR Backend Switch & Vision API Settings ---
+        api_tab = QtWidgets.QWidget()
+        api_tab_lay = QtWidgets.QVBoxLayout(api_tab)
+        api_tab_lay.setSpacing(14)
 
         mode_group = QtWidgets.QGroupBox("스캔 OCR 엔진 선택")
         mode_lay = QtWidgets.QVBoxLayout(mode_group)
@@ -379,14 +476,14 @@ class EngineSettingsDialog(QtWidgets.QDialog):
             self.radio_local.setChecked(True)
         mode_lay.addWidget(self.radio_local)
         mode_lay.addWidget(self.radio_api)
-        layout.addWidget(mode_group)
+        api_tab_lay.addWidget(mode_group)
 
         self.api_group = QtWidgets.QGroupBox("Vision API 연결 설정 (OpenAI 호환 규격)")
         api_lay = QtWidgets.QVBoxLayout(self.api_group)
 
         preset_row = QtWidgets.QHBoxLayout()
         preset_row.addWidget(QtWidgets.QLabel("프리셋:"))
-        for key, (label, url, model) in VISION_API_PRESETS.items():
+        for _, (label, url, model) in VISION_API_PRESETS.items():
             btn = QtWidgets.QPushButton(label.split(" ")[0])
             btn.setToolTip(f"{label} ({url})")
             btn.clicked.connect(lambda _=False, u=url, m=model: self._apply_preset(u, m))
@@ -427,21 +524,83 @@ class EngineSettingsDialog(QtWidgets.QDialog):
         )
         hint.setObjectName("HintLabel")
         api_lay.addWidget(hint)
-        layout.addWidget(self.api_group)
+        api_tab_lay.addWidget(self.api_group)
 
         self.radio_api.toggled.connect(self.api_group.setEnabled)
         self.api_group.setEnabled(self.radio_api.isChecked())
+        self.tabs.addTab(api_tab, "2. OCR 모드 · Vision API 설정")
 
         btn_row = QtWidgets.QHBoxLayout()
         btn_row.addStretch(1)
-        btn_cancel = QtWidgets.QPushButton("취소")
-        btn_save = QtWidgets.QPushButton("저장")
-        btn_save.setObjectName("PrimaryButton")
-        btn_cancel.clicked.connect(self.reject)
-        btn_save.clicked.connect(self._on_save)
-        btn_row.addWidget(btn_cancel)
-        btn_row.addWidget(btn_save)
+        self.btn_close_cancel = QtWidgets.QPushButton("닫기")
+        self.btn_save = QtWidgets.QPushButton("설정 저장")
+        self.btn_save.setObjectName("PrimaryButton")
+        self.btn_close_cancel.clicked.connect(self.reject)
+        self.btn_save.clicked.connect(self._on_save)
+        btn_row.addWidget(self.btn_close_cancel)
+        btn_row.addWidget(self.btn_save)
         layout.addLayout(btn_row)
+
+    def refresh_diagnostics(self, probe_wsl_internals: bool = False) -> DoctorReport:
+        rep = self._doctor.diagnose(probe_wsl_internals=probe_wsl_internals)
+        self._last_report = rep
+        self.diag_box.setPlainText(rep.format_human())
+        self.wsl_help_row.setVisible(rep.os_name.lower() == "windows" and not rep.wsl_available)
+        if rep.local_engine_ready:
+            self.btn_install_engine.setText("엔진 점검 · 복구 (준비됨)")
+            self.btn_install_engine.setEnabled(True)
+        elif rep.can_install_local_engine and rep.wsl_available:
+            self.btn_install_engine.setText("원클릭 AI 엔진 자동 설치")
+            self.btn_install_engine.setEnabled(True)
+        else:
+            self.btn_install_engine.setText("로컬 엔진 조건 미충족 (Vision API 권장)")
+            self.btn_install_engine.setEnabled(False)
+        return rep
+
+    def _on_copy_wsl_cmd(self) -> None:
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(WSL_ENABLE_COMMAND)
+        self.install_log.setVisible(True)
+        self.install_log.appendPlainText(f"[복사됨] 관리자 PowerShell에 붙여넣으세요: {WSL_ENABLE_COMMAND}")
+
+    def _on_start_install(self) -> None:
+        if self._install_worker is not None and self._install_worker.isRunning():
+            return
+        self._install_cancel.clear()
+        self.bar_install.setVisible(True)
+        self.bar_install.setValue(0)
+        self.install_log.setVisible(True)
+        self.install_log.clear()
+        self.btn_install_engine.setEnabled(False)
+        self.btn_recheck.setEnabled(False)
+        self.btn_cancel_install.setVisible(True)
+        self.btn_cancel_install.setEnabled(True)
+        force_repair = bool(self._last_report and self._last_report.local_engine_ready)
+        self._install_worker = EngineInstallWorker(
+            self._installer, self._install_cancel, force=force_repair, parent=self
+        )
+        self._install_worker.progress.connect(self._on_install_progress)
+        self._install_worker.finished_install.connect(self._on_install_finished)
+        self._install_worker.start()
+
+    def _on_cancel_install(self) -> None:
+        self._install_cancel.set()
+        self.btn_cancel_install.setEnabled(False)
+        self.install_log.appendPlainText("설치 중단 요청됨...")
+
+    def _on_install_progress(self, pct: int, _stage: str, msg: str) -> None:
+        self.bar_install.setValue(max(0, min(100, pct)))
+        self.install_log.appendPlainText(msg)
+
+    def _on_install_finished(self, result: object) -> None:
+        self.btn_cancel_install.setVisible(False)
+        self.btn_recheck.setEnabled(True)
+        if isinstance(result, InstallResult):
+            self.install_log.appendPlainText(result.message)
+            if result.ok:
+                self.bar_install.setValue(100)
+        self.refresh_diagnostics(probe_wsl_internals=True)
 
     def _apply_preset(self, url: str, model: str) -> None:
         self.edit_api_url.setText(url)
@@ -688,7 +847,7 @@ class MainWindow(QtWidgets.QMainWindow):
         title_box.addWidget(subtitle_lbl)
         header_row.addLayout(title_box, 1)
 
-        self.btn_engine_settings = QtWidgets.QPushButton("엔진 · API 설정")
+        self.btn_engine_settings = QtWidgets.QPushButton("환경 진단 · 엔진 설정")
         self.btn_engine_settings.clicked.connect(self._on_open_engine_settings)
         header_row.addWidget(self.btn_engine_settings, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
@@ -1111,8 +1270,8 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.lbl_engine_badge.setText("엔진 대기 중 (VRAM 점유 0%)")
 
-    def _on_open_engine_settings(self) -> None:
-        dlg = EngineSettingsDialog(self._app_settings, parent=self)
+    def _on_open_engine_settings(self, initial_tab: int = 0) -> None:
+        dlg = EngineSettingsDialog(self._app_settings, initial_tab=initial_tab, parent=self)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             self._app_settings = dlg.updated_settings()
             self._refresh_idle_badge()
@@ -1205,6 +1364,37 @@ class MainWindow(QtWidgets.QMainWindow):
         if opts.output_dir_mode == "single_folder" and opts.output_dir is None:
             QtWidgets.QMessageBox.warning(self, "폴더 확인", "결과를 모을 대상 폴더를 지정해 주세요.")
             return
+
+        # Non-intrusive pre-flight check for fresh PCs without local WSL distro installed yet
+        needs_scan_capable_engine = any(p.is_dir() or p.suffix.lower() == ".pdf" for p in self._queued_paths)
+        if (
+            opts.ocr_backend == "local_wsl"
+            and needs_scan_capable_engine
+            and self._runner_factory is ConversionJobRunner
+        ):
+            quick_rep = SystemDoctor(settings=self._app_settings).diagnose(probe_wsl_internals=False)
+            if not quick_rep.distro_exists:
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("로컬 AI 엔진 미설치 안내")
+                box.setIcon(QtWidgets.QMessageBox.Icon.Information)
+                box.setText(
+                    "이 PC에는 아직 로컬 스캔 OCR 엔진(WSL2)이 설치되어 있지 않습니다.\n"
+                    "(디지털 텍스트 PDF와 Word 문서는 엔진 없이도 바로 변환됩니다.)"
+                )
+                btn_setup = box.addButton("원클릭 엔진 설치 열기", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+                btn_api = box.addButton("Vision API로 전환", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+                btn_continue = box.addButton("그대로 진행 (디지털 PDF용)", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton("취소", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked == btn_setup:
+                    self._on_open_engine_settings(initial_tab=0)
+                    return
+                if clicked == btn_api:
+                    self._on_open_engine_settings(initial_tab=1)
+                    return
+                if clicked != btn_continue:
+                    return
 
         self._cancel_event.clear()
         self._has_started_conversion = True

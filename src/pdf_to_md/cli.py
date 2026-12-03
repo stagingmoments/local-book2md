@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pdf_to_md.config import ConversionOptions, clamp_max_side, enforce_non_c_env, load_app_settings
 from pdf_to_md.doctor import SystemDoctor
+from pdf_to_md.engine_installer import LocalEngineInstaller
 from pdf_to_md.pipeline import ConversionJobRunner
 from pdf_to_md.secret_store import unprotect_secret
 
@@ -28,6 +29,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("inputs", nargs="*", type=Path, help="Input files (.pdf, .docx) or image folders")
     parser.add_argument("--doctor", action="store_true", help="Inspect OS, GPU/VRAM, WSL2, and engine readiness")
     parser.add_argument("--json", action="store_true", help="Output --doctor diagnostics as JSON")
+    parser.add_argument("--setup-engine", action="store_true", help="Install or repair the isolated WSL2 AI engine")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --setup-engine steps without modifying system")
+    parser.add_argument("--force", action="store_true", help="Force --setup-engine even if already ready or low VRAM")
     parser.add_argument("--max-side", type=int, default=2200, help="Long-side resize pixels (1400-2800)")
     parser.add_argument("--unwarp", action="store_true", help="Enable UVDoc page unwarping")
     parser.add_argument("--no-split-spreads", action="store_true", help="Disable auto half-splitting for landscape slides/tables")
@@ -52,8 +56,18 @@ def main(argv: list[str] | None = None) -> int:
             print(report.format_human())
         return 0
 
+    if args.setup_engine:
+        installer = LocalEngineInstaller()
+        result = installer.install(
+            progress_cb=lambda pct, stage, msg: print(f"[{pct:3d}%] {msg}"),
+            dry_run=args.dry_run,
+            force=args.force,
+        )
+        print(result.message)
+        return 0 if result.ok else 1
+
     if not args.inputs:
-        parser.error("the following arguments are required: inputs (or use --doctor)")
+        parser.error("the following arguments are required: inputs (or use --doctor / --setup-engine)")
 
     settings = load_app_settings()
     api_key = args.api_key or os.environ.get("VISION_API_KEY", "")
